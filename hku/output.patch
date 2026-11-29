@@ -1,17 +1,18 @@
 --- a/src/laserMapping.cpp
 +++ b/src/laserMapping.cpp
-@@ -41,6 +41,10 @@
+@@ -41,6 +41,11 @@
  #include <chrono>
  #include <unistd.h>
  #include <Python.h>
 +#include "flight_odometry.hpp"
++#include "update_plane_display.hpp"
 +#include "frame_imu.hpp"
 +#include "fast_lio/msg/frame_timing.hpp"
 +#include <sensor_msgs/point_cloud2_iterator.hpp>
  #include <so3_math.h>
  #include <rclcpp/rclcpp.hpp>
  #include <Eigen/Core>
-@@ -280,8 +284,25 @@
+@@ -280,8 +285,25 @@
      kdtree_delete_time = omp_get_wtime() - delete_begin;
  }
  
@@ -37,7 +38,7 @@
      mtx_buffer.lock();
      scan_count ++;
      double cur_time = get_time_sec(msg->header.stamp);
-@@ -290,6 +311,8 @@
+@@ -290,6 +312,8 @@
      {
          std::cerr << "lidar loop back, clear buffer" << std::endl;
          lidar_buffer.clear();
@@ -46,7 +47,7 @@
      }
      if (is_first_lidar)
      {
-@@ -301,7 +324,8 @@
+@@ -301,7 +325,8 @@
      lidar_buffer.push_back(ptr);
      time_buffer.push_back(cur_time);
      last_timestamp_lidar = cur_time;
@@ -56,7 +57,7 @@
      mtx_buffer.unlock();
      sig_buffer.notify_all();
  }
-@@ -310,6 +334,7 @@
+@@ -310,6 +335,7 @@
  bool   timediff_set_flg = false;
  void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg) 
  {
@@ -64,7 +65,7 @@
      mtx_buffer.lock();
      double cur_time = get_time_sec(msg->header.stamp);
      double preprocess_start_time = omp_get_wtime();
-@@ -318,6 +343,8 @@
+@@ -318,6 +344,8 @@
      {
          std::cerr << "lidar loop back, clear buffer" << std::endl;
          lidar_buffer.clear();
@@ -73,7 +74,7 @@
      }
      if(is_first_lidar)
      {
-@@ -342,7 +369,8 @@
+@@ -342,7 +370,8 @@
      lidar_buffer.push_back(ptr);
      time_buffer.push_back(last_timestamp_lidar);
      
@@ -83,7 +84,7 @@
      mtx_buffer.unlock();
      sig_buffer.notify_all();
  }
-@@ -428,6 +456,8 @@
+@@ -428,6 +457,8 @@
          imu_buffer.pop_front();
      }
  
@@ -92,14 +93,12 @@
      lidar_buffer.pop_front();
      time_buffer.pop_front();
      lidar_pushed = false;
-@@ -543,23 +573,50 @@
+@@ -543,23 +574,50 @@
      */
  }
  
 -void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
-+void publish_frame_body(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& full_pub,
-+                        const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& xyz_pub)
- {
+-{
 -    int size = feats_undistort->points.size();
 -    PointCloudXYZI::Ptr laserCloudIMUBody(new PointCloudXYZI(size, 1));
 -
@@ -107,6 +106,17 @@
 -    {
 -        RGBpointBodyLidarToIMU(&feats_undistort->points[i], \
 -                            &laserCloudIMUBody->points[i]);
+-    }
+-
+-    sensor_msgs::msg::PointCloud2 laserCloudmsg;
+-    pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
+-    laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
+-    laserCloudmsg.header.frame_id = "body";
+-    pubLaserCloudFull_body->publish(laserCloudmsg);
+-    publish_count -= PUBFRAME_PERIOD;
++void publish_frame_body(const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& full_pub,
++                        const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& xyz_pub)
++{
 +    const bool want_full = full_pub->get_subscription_count() > 0;
 +    const bool want_xyz = xyz_pub->get_subscription_count() > 0;
 +    if (!want_full && !want_xyz) return;
@@ -147,18 +157,11 @@
 +        pcl::toROSMsg(full_cloud, full);
 +        full.header = header;
 +        full_pub->publish(full);
-     }
--
--    sensor_msgs::msg::PointCloud2 laserCloudmsg;
--    pcl::toROSMsg(*laserCloudIMUBody, laserCloudmsg);
--    laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
--    laserCloudmsg.header.frame_id = "body";
--    pubLaserCloudFull_body->publish(laserCloudmsg);
--    publish_count -= PUBFRAME_PERIOD;
++    }
  }
  
  void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect)
-@@ -625,12 +682,30 @@
+@@ -625,12 +683,30 @@
      
  }
  
@@ -190,7 +193,16 @@
      pubOdomAftMapped->publish(odomAftMapped);
      auto P = kf.get_P();
      for (int i = 0; i < 6; i ++)
-@@ -928,6 +1003,15 @@
+@@ -677,3 +753,8 @@
++fast_lio::UpdatePlaneDisplay update_plane_display;
++
+ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
+ {
++    update_plane_display.record_pose(s.rot.toRotationMatrix() * s.offset_R_L_I.toRotationMatrix(),
++                                     s.rot * s.offset_T_L_I + s.pos);
++
+     double match_start = omp_get_wtime();
+@@ -928,7 +1009,17 @@
          }
          sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
          pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
@@ -204,9 +216,11 @@
 +                });
 +        body_xyz_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body_xyz", 3);
          pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
++        update_plane_display.init(*this);
          pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
          pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", 20);
-@@ -959,6 +1043,11 @@
+         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
+@@ -959,6 +1050,11 @@
      {
          if(sync_packages(Measures))
          {
@@ -218,16 +232,18 @@
              if (flg_first_scan)
              {
                  first_lidar_time = Measures.lidar_beg_time;
-@@ -1061,7 +1150,7 @@
+@@ -1061,7 +1157,9 @@
              double t_update_end = omp_get_wtime();
  
              /******* Publish odometry *******/
 -            publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
-+            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, effct_feat_num > 0 ? flight_output_.get() : nullptr);
++            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, flight_output_.get());
++
++            update_plane_display.publish(get_ros_time(lidar_end_time), effct_feat_num, *laserCloudOri, *corr_normvect);
  
              /*** add the feature points to map kdtree ***/
              t3 = omp_get_wtime();
-@@ -1071,7 +1160,7 @@
+@@ -1071,7 +1169,7 @@
              /******* Publish points *******/
              if (path_en)                         publish_path(pubPath_);
              if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
@@ -236,7 +252,7 @@
              if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
              // if (map_pub_en) publish_map(pubLaserCloudMap_);
  
-@@ -1130,7 +1219,8 @@
+@@ -1130,7 +1228,8 @@
  
  private:
      rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_;

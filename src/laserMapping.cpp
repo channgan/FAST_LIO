@@ -47,10 +47,12 @@
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
 #include "flight_odometry.hpp"
+#include "update_plane_display.hpp"
 #include "fast_lio/msg/frame_timing.hpp"
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -158,6 +160,9 @@ pcl::VoxelGrid<PointType> downSizeFilterMap;
 KD_TREE<PointType> ikdtree;
 bool plane_association = false;
 fast_lio::LocalPlaneMap plane_map;
+// Targets remain valid until the current frame is integrated into the map.
+bool capture_plane_matches = false;
+std::vector<fast_lio::PlaneMatch> display_matches;
 std::size_t matched_plane_count = 0;
 
 V3F XAxisPoint_body(LIDAR_SP_LEN, 0.0, 0.0);
@@ -801,6 +806,7 @@ void collect_plane_observations(const state_ikfom& state)
     const Eigen::Matrix3d rotation = lidar_rotation(state);
     const Eigen::Vector3d translation = state.pos + state.rot * state.offset_T_L_I;
     const auto pairs = plane_map.associate(adaptive_scan.patches, rotation, translation);
+    display_matches.clear();
     matched_plane_count = 0;
     for (const auto& pair : pairs) {
         const auto& patch = adaptive_scan.patches[pair.scan_index];
@@ -841,8 +847,63 @@ void collect_plane_observations(const state_ikfom& state)
             corr_normvect->push_back(measurement);
             total_residual += std::abs(residual);
         }
-        if (laserCloudOri->size() != before) ++matched_plane_count;
+        if (laserCloudOri->size() != before) {
+            ++matched_plane_count;
+            if (capture_plane_matches) display_matches.push_back(pair);
+        }
     }
+}
+
+visualization_msgs::msg::MarkerArray plane_match_markers(bool corrected)
+{
+    using Marker = visualization_msgs::msg::Marker;
+    visualization_msgs::msg::MarkerArray out;
+    Marker faces;
+    faces.header.frame_id = "camera_init";
+    faces.header.stamp = Measures.lidar_end_stamp;
+    faces.pose.orientation.w = 1;
+    faces.scale.x = faces.scale.y = faces.scale.z = 1;
+    faces.ns = "matched_scan_patches";
+    faces.type = Marker::TRIANGLE_LIST;
+    faces.color.a = 0.85;
+    Marker links = faces;
+    links.ns = "scan_to_map_centroids";
+    links.type = Marker::LINE_LIST;
+    links.scale.x = 0.015;
+    links.color.r = links.color.g = links.color.b = links.color.a = 1;
+    const auto point = [](const Eigen::Vector3d& p) {
+        geometry_msgs::msg::Point msg;
+        msg.x = p.x(); msg.y = p.y(); msg.z = p.z();
+        return msg;
+    };
+    const auto rotation = lidar_rotation(state_point);
+    if (corrected) for (const auto& match : display_matches) {
+        const auto& patch = adaptive_scan.patches[match.scan_index];
+        const Eigen::Vector3d u = patch.normal.unitOrthogonal(), v = patch.normal.cross(u);
+        Eigen::Vector2d upper = Eigen::Vector2d::Constant(-std::numeric_limits<double>::infinity());
+        Eigen::Vector2d lower = -upper;
+        for (auto index : patch.support_indices) {
+            const Eigen::Vector3d delta = scan_position(index) - patch.centroid;
+            const Eigen::Vector2d uv(delta.dot(u), delta.dot(v));
+            lower = lower.cwiseMin(uv); upper = upper.cwiseMax(uv);
+        }
+        const Eigen::Vector3d center = rotation * patch.centroid + pos_lid;
+        const Eigen::Vector3d normal = (rotation * patch.normal).cwiseAbs();
+        auto color = faces.color;
+        color.r = normal.x(); color.g = normal.y(); color.b = normal.z();
+        for (int corner : {0, 1, 3, 0, 3, 2}) {
+            const double x = corner & 1 ? upper.x() : lower.x();
+            const double y = corner & 2 ? upper.y() : lower.y();
+            faces.points.push_back(point(center + rotation * (x * u + y * v)));
+            faces.colors.push_back(color);
+        }
+        links.points.push_back(point(center));
+        links.points.push_back(point(match.target->points.mean));
+    }
+    if (faces.points.empty()) faces.action = links.action = Marker::DELETE;
+    out.markers.push_back(std::move(faces));
+    out.markers.push_back(std::move(links));
+    return out;
 }
 
 void collect_knn_observations(state_ikfom& s, bool rematch)
@@ -910,8 +971,13 @@ void collect_knn_observations(state_ikfom& s, bool rematch)
 
 }
 
+fast_lio::UpdatePlaneDisplay update_plane_display;
+
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
 {
+    update_plane_display.record_pose(s.rot.toRotationMatrix() * s.offset_R_L_I.toRotationMatrix(),
+                                     s.rot * s.offset_T_L_I + s.pos);
+
     double match_start = omp_get_wtime();
     laserCloudOri->clear();
     corr_normvect->clear();
@@ -1199,6 +1265,8 @@ public:
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         body_xyz_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body_xyz", 3);
+        if (plane_association) plane_matches_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("/plane_matches", 1);
+        update_plane_display.init(*this);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
         pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", 20);
         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
@@ -1340,6 +1408,7 @@ private:
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
+            capture_plane_matches = plane_matches_pub_ && plane_matches_pub_->get_subscription_count() > 0;
             const bool corrected = kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
@@ -1352,11 +1421,15 @@ private:
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
-            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, corrected ? flight_output_.get() : nullptr);
+            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, flight_output_.get());
+
+            update_plane_display.publish(Measures.lidar_end_stamp, corrected ? effct_feat_num : 0, *laserCloudOri, *corr_normvect);
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
             if (plane_association) {
+                if (capture_plane_matches) plane_matches_pub_->publish(plane_match_markers(corrected));
+                display_matches.clear();
                 if (corrected) integrate_plane_scan();
                 kdtree_incremental_time = omp_get_wtime() - t3;
             } else {
@@ -1444,6 +1517,7 @@ private:
     rclcpp::TimerBase::SharedPtr map_pub_timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
 
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr plane_matches_pub_;
     bool effect_pub_en = false, map_pub_en = false;
     int effect_feat_num = 0, frame_num = 0;
     double deltaT, deltaR, aver_time_consu = 0, aver_time_icp = 0, aver_time_match = 0, aver_time_incre = 0, aver_time_solve = 0, aver_time_const_H_time = 0;

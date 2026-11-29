@@ -51,7 +51,7 @@
             normal_group_cap: 120        # zero disables the cap
 
         flight_output:
-            queue_depth: 32             # Corrected scans buffered by the PX4 output thread
+            queue_depth: 32             # Scan-end states buffered by the PX4 output thread
             max_sample_age_s: 0.5       # Discard stale observations, retaining the actual scan stamp
 
         publish:

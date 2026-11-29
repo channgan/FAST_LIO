@@ -24,7 +24,7 @@ public:
     FlightOdometry(const FlightOdometry&) = delete;
     FlightOdometry& operator=(const FlightOdometry&) = delete;
 
-    // Submit one corrected scan-end pose and its measured body twist.
+    // Submit one scan-end pose (laser-corrected or IMU-propagated) and its measured body twist.
     void submit(const nav_msgs::msg::Odometry& corrected_scan);
 
 private:

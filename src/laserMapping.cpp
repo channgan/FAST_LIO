@@ -48,6 +48,8 @@
 #include "IMU_Processing.hpp"
 #include "flight_odometry.hpp"
 #include "update_plane_display.hpp"
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <map>
 #include "fast_lio/msg/frame_timing.hpp"
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -118,6 +120,15 @@ fast_lio::SelectionStats selection_stats;
 std::ofstream frame_metrics;
 using FrameTiming = fast_lio::msg::FrameTiming;
 rclcpp::Publisher<FrameTiming>::SharedPtr timing_pub;
+
+// The mapping timer and optional PX4 sender thread can report concurrently.
+std::mutex counter_mutex;
+std::map<std::string, uint64_t> output_counts;
+void count_output(const char* reason)
+{
+    std::lock_guard<std::mutex> lock(counter_mutex);
+    ++output_counts[reason];
+}
 
 void record_timing(int64_t end, uint8_t stage, int64_t steady)
 {
@@ -466,11 +477,15 @@ void buffer_imu(sensor_msgs::msg::Imu::UniquePtr input)
 bool sync_packages(MeasureGroup &meas)
 {
     std::lock_guard<std::mutex> lock(mtx_buffer);
-    if (lidar_buffer.empty())
+    if (lidar_buffer.empty()) {
+        count_output("poll.no_scan");
         return false;
+    }
     const auto& scan = lidar_buffer.front();
-    if (!fast_lio::collect_frame_imu(imu_buffer, scan.end, meas.imu, meas.imu_after_end))
+    if (!fast_lio::collect_frame_imu(imu_buffer, scan.end, meas.imu, meas.imu_after_end)) {
+        count_output("poll.wait_for_imu");
         return false;
+    }
     meas.lidar = scan.points;
     meas.preprocess_ms = scan.preprocess_ms;
     meas.lidar_begin_stamp = scan.begin;
@@ -751,7 +766,11 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
         twist.angular.z = gyro.z - state_point.bg.z();
         if (external_observation) external_observation->submit(odomAftMapped);
     }
+    if (!external_observation) count_output("px4.disabled");
+    else if (!imu || rclcpp::Time(imu->header.stamp) != Measures.lidar_end_stamp)
+        count_output("px4.frame_end_imu_missing");
     pubOdomAftMapped->publish(odomAftMapped);
+    count_output("lio.published");
 
     geometry_msgs::msg::TransformStamped trans;
     trans.header.frame_id = "camera_init";
@@ -1250,6 +1269,23 @@ public:
         {
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
         }
+        const auto counters = create_publisher<diagnostic_msgs::msg::DiagnosticStatus>("lio/output_counts", 5);
+        const auto instance = std::to_string(fast_lio::steady_ns());
+        count_timer_ = create_wall_timer(std::chrono::seconds(1), [counters, instance] {
+            diagnostic_msgs::msg::DiagnosticStatus msg;
+            msg.name = "LIO output counts";
+            msg.hardware_id = instance;
+            {
+                std::lock_guard<std::mutex> lock(counter_mutex);
+                for (const auto& entry : output_counts) {
+                    diagnostic_msgs::msg::KeyValue kv;
+                    kv.key = entry.first;
+                    kv.value = std::to_string(entry.second);
+                    msg.values.push_back(std::move(kv));
+                }
+            }
+            counters->publish(msg);
+        });
         timing_pub = create_publisher<FrameTiming>("lio/frame_timing", 200);
         if (declare_parameter<bool>("flight_output.enabled", false))
             flight_output_ = std::make_unique<fast_lio::FlightOdometry>(*this,
@@ -1257,7 +1293,7 @@ public:
                     if (enqueued) record_timing(end, FrameTiming::ENQUEUED, enqueued);
                     if (dequeued) record_timing(end, FrameTiming::DEQUEUED, dequeued);
                     if (published) record_timing(end, FrameTiming::PUBLISHED, published);
-                });
+                }, count_output);
         imu_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         rclcpp::SubscriptionOptions imu_options;
         imu_options.callback_group = imu_group_;
@@ -1294,6 +1330,8 @@ public:
 
 private:
 
+    rclcpp::TimerBase::SharedPtr count_timer_;
+
     void timer_callback()
     {
         if(sync_packages(Measures))
@@ -1303,6 +1341,7 @@ private:
             {
                 first_lidar_time = Measures.lidar_beg_time;
                 p_imu->first_lidar_time = first_lidar_time;
+                count_output("lio.first_scan");
                 flg_first_scan = false;
                 return;
             }
@@ -1320,8 +1359,9 @@ private:
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
-            if (feats_undistort->empty() || (feats_undistort == NULL))
+            if (!feats_undistort || feats_undistort->empty())
             {
+                count_output("lio.empty_deskewed_cloud");
                 RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
                 return;
             }
@@ -1351,6 +1391,7 @@ private:
             // until the map can represent a combination, including partially sparse scans.
             if (plane_association && plane_map.size() < 2) {
                 integrate_plane_scan();
+                count_output(plane_map.size() < 2 ? "lio.bootstrap_wait" : "lio.map_seed");
                 write_frame_metrics(plane_map.size() < 2 ? "bootstrap_wait" : "seed", t0, omp_get_wtime() - t1);
                 return;
             }
@@ -1367,6 +1408,7 @@ private:
                     }
                     ikdtree.Build(feats_down_world->points);
                 }
+                count_output(feats_down_size > 5 ? "lio.map_seed" : "lio.bootstrap_wait");
                 write_frame_metrics(feats_down_size > 5 ? "seed" : "bootstrap_wait", t0, omp_get_wtime() - t1);
                 return;
             }
@@ -1377,6 +1419,7 @@ private:
             /*** ICP and iterated Kalman filter update ***/
             if (!plane_association && feats_down_size < 5)
             {
+                count_output("lio.insufficient_points");
                 write_frame_metrics("insufficient", t0, 0.0);
                 RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
                 return;

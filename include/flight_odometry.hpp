@@ -19,7 +19,8 @@ class FlightOdometry
 {
 public:
     using TimingSink = std::function<void(int64_t scan_end, int64_t enqueued, int64_t dequeued, int64_t published)>;
-    explicit FlightOdometry(rclcpp::Node& node, TimingSink timing = {});
+    using CountSink = std::function<void(const char*)>;
+    explicit FlightOdometry(rclcpp::Node& node, TimingSink timing = {}, CountSink counts = {});
     ~FlightOdometry();
     FlightOdometry(const FlightOdometry&) = delete;
     FlightOdometry& operator=(const FlightOdometry&) = delete;

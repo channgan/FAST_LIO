@@ -38,6 +38,7 @@ using Status = px4_msgs::msg::VehicleStatus;
 using Clock = std::chrono::steady_clock;
 
 constexpr uint64_t pairing_us = 50000;
+constexpr uint64_t attitude_history_us = 500000 + pairing_us;
 
 uint64_t difference(uint64_t a, uint64_t b) { return a >= b ? a - b : b - a; }
 
@@ -130,15 +131,11 @@ Attitude::ConstSharedPtr nearest_attitude(const std::deque<Attitude::ConstShared
 
 class FlightOdometry::Impl {
 public:
-    Impl(rclcpp::Node& node, TimingSink timing) : node_(node), timing_(std::move(timing))
+    Impl(rclcpp::Node& node, TimingSink timing, CountSink counts) : node_(node), timing_(std::move(timing)), counts_(std::move(counts))
     {
         const auto depth = node.declare_parameter<int>("flight_output.queue_depth", 32);
         if (depth < 1 || depth > 4096) throw std::invalid_argument("flight_output.queue_depth must be 1..4096");
         depth_ = static_cast<size_t>(depth);
-        const auto max_age = node.declare_parameter<double>("flight_output.max_sample_age_s", .5);
-        if (!std::isfinite(max_age) || max_age <= 0 || max_age > 10)
-            throw std::invalid_argument("flight_output.max_sample_age_s must be in (0, 10]");
-        max_age_us_ = static_cast<uint64_t>(max_age * 1e6);
         const auto rotation = node.declare_parameter<std::vector<double>>("flight_output.rotation_fc_imu", std::vector<double>{});
         const auto offset = node.declare_parameter<std::vector<double>>("flight_output.translation_fc_imu", std::vector<double>{});
         imu_from_fc_ = flight::fc_from_imu(rotation, offset).inverse();
@@ -165,14 +162,21 @@ public:
                 if (!attitude_id_.accept(attitude_sub_->get_publisher_count(), info, m->timestamp_sample)) return;
                 attitudes_.push_back(m);
                 while (attitudes_.size() > 1 &&
-                       (m->timestamp_sample - attitudes_.front()->timestamp_sample > max_age_us_ + pairing_us ||
+                       (m->timestamp_sample - attitudes_.front()->timestamp_sample > attitude_history_us ||
                         attitudes_.size() > 8192))
                     attitudes_.pop_front();
             }, options);
         const std::string prefix = ns_.empty() ? "/" : "/" + ns_ + "/";
         residual_request_ = node.create_publisher<std_msgs::msg::Header>(
             prefix + "nmpc/planner/residual_land_request", 1);
-        worker_ = std::thread([this] { run(); });
+        direct_publish_ = node.declare_parameter<bool>("flight_output.direct_publish", true);
+        const auto path = node.declare_parameter<std::string>("diagnostics.send_csv", "");
+        if (!path.empty()) {
+            send_log_.open(path);
+            if (!send_log_) throw std::runtime_error("Cannot open send timing log: " + path);
+            send_log_ << "scan_end_ns,start_ns,publish_ns,returned_ns\n";
+        }
+        if (!direct_publish_) worker_ = std::thread([this] { run(); });
     }
 
     ~Impl()
@@ -188,11 +192,16 @@ public:
 
     void submit(const Raw& m)
     {
+        if (direct_publish_) {
+            process(m, steady_ns(), false);
+            return;
+        }
         std::unique_lock<std::mutex> guard(queue_mutex_);
         if (stopping_) return;
         if (queue_.size() == depth_) {
             queue_.pop_front();
             ++overwrites_;
+            count("px4.queue_overwrite");
         }
         queue_.push_back(m);
         const auto enqueued = steady_ns();
@@ -217,41 +226,47 @@ private:
                 dequeued = steady_ns();
                 dropped = overwrites_;
             }
-            try {
-                if (dropped != reported_overwrites_) {
-                    reported_overwrites_ = dropped;
-                    RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
-                        "Flight odometry send queue full; discarded %zu older states in this session", dropped);
-                }
-                int64_t published = 0;
-                send(msg, published);
-                if (timing_) timing_(rclcpp::Time(msg.header.stamp).nanoseconds(),
-                                     0, dequeued, published);
-            } catch (const std::exception& e) {
-                if (rclcpp::ok())
-                    RCLCPP_ERROR_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000, "Flight odometry: %s", e.what());
+            if (dropped != reported_overwrites_) {
+                reported_overwrites_ = dropped;
+                RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
+                    "Flight odometry send queue full; discarded %zu older states in this session", dropped);
             }
+            process(msg, dequeued, true);
         }
     }
 
-    bool fresh_sample(uint64_t sample, int64_t now) const
+    void process(const Raw& msg, int64_t started, bool queued)
     {
-        return now > 0 && sample <= static_cast<uint64_t>(now) && now - sample <= max_age_us_;
+        try {
+            int64_t published = 0, returned = 0;
+            send(msg, published, returned);
+            const auto stamp = rclcpp::Time(msg.header.stamp).nanoseconds();
+            if (timing_) timing_(stamp, 0, queued ? started : 0, published);
+            if (send_log_.is_open() && returned)
+                send_log_ << stamp << ',' << started << ',' << published << ',' << returned << '\n';
+        } catch (const std::exception& e) {
+            if (rclcpp::ok())
+                RCLCPP_ERROR_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000, "Flight odometry: %s", e.what());
+        }
     }
 
-    void send(const Raw& m, int64_t& published)
+    void count(const char* reason) { if (counts_) counts_(reason); }
+
+    void send(const Raw& m, int64_t& published, int64_t& returned)
     {
-        if (m.header.stamp.sec < 0 || m.header.stamp.nanosec >= 1000000000 || ev_fault_) return;
+        if (m.header.stamp.sec < 0 || m.header.stamp.nanosec >= 1000000000) return count("px4.invalid_stamp");
+        if (ev_fault_) return count("px4.fault_latched");
         const uint64_t sample = static_cast<uint64_t>(rclcpp::Time(m.header.stamp).nanoseconds()) / 1000;
-        if (!sample || sample <= last_sample_) return;
+        if (!sample || sample <= last_sample_) return count("px4.nonincreasing_or_zero_stamp");
         const int64_t now = node_.now().nanoseconds() / 1000;
-        if (!fresh_sample(sample, now) || !ev_->get_subscription_count()) return;
+        if (now <= 0 || sample > static_cast<uint64_t>(now)) return count("px4.future_stamp");
+        if (!ev_->get_subscription_count()) return count("px4.no_subscriber");
         last_sample_ = sample;
         if (Clock::now() >= next_graph_check_) {
             if (node_.count_publishers(ev_->get_topic_name()) > 1) {
                 ev_fault_ = true;
                 RCLCPP_ERROR(node_.get_logger(), "Multiple PX4 visual odometry publishers; EV output stopped");
-                return;
+                return count("px4.duplicate_publisher");
             }
             next_graph_check_ = Clock::now() + std::chrono::milliseconds(100);
         }
@@ -261,26 +276,27 @@ private:
             if (status_id_.fault || attitude_id_.fault) {
                 ev_fault_ = true;
                 RCLCPP_ERROR(node_.get_logger(), "PX4 reference source or timestamp changed; restart EV on the ground");
-                return;
+                return count("px4.reference_fault");
             }
             if (!status_ || Clock::now() - status_received_ > std::chrono::seconds(2) ||
-                difference(now, status_->timestamp) > 2000000) return;
+                difference(now, status_->timestamp) > 2000000) return count("px4.status_missing_or_stale");
             if (!ev_locked_) {
-                if (status_->arming_state != Status::ARMING_STATE_DISARMED) return;
+                if (status_->arming_state != Status::ARMING_STATE_DISARMED) return count("px4.init_armed");
                 attitude = nearest_attitude(attitudes_, sample);
             }
         }
         BodyState body;
-        if (!body_state(m, imu_from_fc_, body)) return;
+        if (!body_state(m, imu_from_fc_, body)) return count("px4.invalid_body_state");
         if (!ev_locked_) {
-            if (!attitude || body.angular_fc.norm() > .12) return;
+            if (!attitude) return count("px4.init_attitude_missing");
+            if (body.angular_fc.norm() > .12) return count("px4.init_rotating");
             local_from_world_ = flight::initial_local_frd(body, px4_q(attitude->q));
             try {
                 reset_counter_ = next_reset_counter(ns_, node_.get_node_base_interface()->get_context()->get_domain_id());
             } catch (const std::exception& e) {
                 ev_fault_ = true;
                 RCLCPP_ERROR(node_.get_logger(), "Cannot initialize EV origin: %s", e.what());
-                return;
+                return count("px4.origin_init_failed");
             }
             ev_locked_ = true;
             RCLCPP_INFO(node_.get_logger(), "Direct FC-IMU external odometry on %s (reset counter %u)",
@@ -290,7 +306,7 @@ private:
         const Quaternion q(local_from_flu.linear() * flight::flu_frd());
         Ev out;
         const int64_t sent = node_.now().nanoseconds() / 1000;
-        if (!fresh_sample(sample, sent)) return;
+        if (sent <= 0 || sample > static_cast<uint64_t>(sent)) return count("px4.future_stamp");
         out.timestamp = static_cast<uint64_t>(sent);
         out.timestamp_sample = sample;
         out.pose_frame = Ev::POSE_FRAME_FRD;
@@ -304,6 +320,8 @@ private:
         out.reset_counter = reset_counter_;
         published = steady_ns();
         ev_->publish(out);
+        returned = steady_ns();
+        count("px4.published");
         check_residual(m, local_from_flu.translation(), local_from_flu.linear() * body.linear_fc);
     }
 
@@ -348,7 +366,7 @@ private:
     Transform imu_from_fc_, local_from_world_;
     bool ev_locked_ = false, ev_fault_ = false;
     uint8_t reset_counter_ = 0;
-    uint64_t max_age_us_ = 0, last_sample_ = 0;
+    uint64_t last_sample_ = 0;
     Clock::time_point next_graph_check_{}, status_received_{};
     rclcpp::Publisher<Ev>::SharedPtr ev_;
     rclcpp::CallbackGroup::SharedPtr group_;
@@ -362,12 +380,15 @@ private:
     std::condition_variable wake_;
     std::deque<Raw> queue_;
     TimingSink timing_;
+    CountSink counts_;
+    bool direct_publish_ = false;
+    std::ofstream send_log_;
     size_t overwrites_ = 0, reported_overwrites_ = 0;
     bool stopping_ = false;
     std::thread worker_;
 };
 
-FlightOdometry::FlightOdometry(rclcpp::Node& node, TimingSink timing) : impl_(new Impl(node, std::move(timing))) {}
+FlightOdometry::FlightOdometry(rclcpp::Node& node, TimingSink timing, CountSink counts) : impl_(new Impl(node, std::move(timing), std::move(counts))) {}
 FlightOdometry::~FlightOdometry() = default;
 void FlightOdometry::submit(const nav_msgs::msg::Odometry& msg) { impl_->submit(msg); }
 } // namespace fast_lio

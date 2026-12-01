@@ -66,10 +66,13 @@ int main(int argc, char** argv)
         scan.child_frame_id = "body";
         scan.pose.pose.orientation.w = 1;
         if (frame >= 40) scan.pose.pose.position.x = (frame - 39) * 1.0;
+        // A late final scan still carries its original acquisition time to PX4.
+        if (frame == 49) std::this_thread::sleep_for(700ms);
         output.submit(scan);
         std::this_thread::sleep_for(95ms);
         executor.spin_some();
         
+        if (frame == 49 && latest_ev != us) return 1;
         if (!first_divergence && requests) return 1;
     }
     const bool passed = requests > 1 && last_request >= first_divergence && latest_ev >= last_request;

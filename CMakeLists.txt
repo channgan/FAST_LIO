@@ -52,6 +52,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rcpputils REQUIRED)
 find_package(rclcpp_components REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(px4_msgs REQUIRED)
@@ -67,6 +68,7 @@ find_package(rosidl_default_generators REQUIRED)
 set(dependencies
   rclcpp
   rclcpp_components
+  diagnostic_msgs
   geometry_msgs
   nav_msgs
   sensor_msgs

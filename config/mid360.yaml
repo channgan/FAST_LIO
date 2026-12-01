@@ -52,7 +52,6 @@
 
         flight_output:
             queue_depth: 32             # Scan-end states buffered by the PX4 output thread
-            max_sample_age_s: 0.5       # Discard stale observations, retaining the actual scan stamp
 
         publish:
             path_en: true                # true: publish Path

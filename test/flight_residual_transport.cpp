@@ -5,6 +5,7 @@
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <thread>
 
 int main(int argc, char** argv)
@@ -31,6 +32,14 @@ int main(int argc, char** argv)
             last_request = rclcpp::Time(m->stamp).nanoseconds() / 1000;
             ++requests;
         });
+    using Residual = geometry_msgs::msg::Vector3Stamped;
+    bool large_residual = false, nonzero_rms = false;
+    auto signed_sub = node->create_subscription<Residual>("lio/residual_cm", qos,
+        [&](Residual::ConstSharedPtr m) {
+            if (m->header.frame_id == "local_frd" && std::abs(m->vector.x) > 50.) large_residual = true;
+        });
+    auto rms_sub = node->create_subscription<Residual>("lio/residual_rms_cm", qos,
+        [&](Residual::ConstSharedPtr m) { if (m->vector.x > 0.) nonzero_rms = true; });
     fast_lio::FlightOdometry output(*node);
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
@@ -75,7 +84,7 @@ int main(int argc, char** argv)
         if (frame == 49 && latest_ev != us) return 1;
         if (!first_divergence && requests) return 1;
     }
-    const bool passed = requests > 1 && last_request >= first_divergence && latest_ev >= last_request;
+    const bool passed = large_residual && nonzero_rms && requests > 1 && last_request >= first_divergence && latest_ev >= last_request;
     if (!passed) RCLCPP_ERROR(node->get_logger(), "requests=%d EV=%lu request=%lu", requests, latest_ev, last_request);
     return passed ? 0 : 1;
 }

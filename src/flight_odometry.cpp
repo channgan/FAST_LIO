@@ -1,6 +1,7 @@
 #include "flight_odometry.hpp"
 #include <odom_variance_bridge/position_consistency.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include "flight_odometry_geometry.hpp"
 
 #include <px4_msgs/msg/vehicle_attitude.hpp>
@@ -33,6 +34,7 @@ using flight::Transform;
 using flight::Vector;
 using Raw = nav_msgs::msg::Odometry;
 using Attitude = px4_msgs::msg::VehicleAttitude;
+using Residual = geometry_msgs::msg::Vector3Stamped;
 using Ev = px4_msgs::msg::VehicleOdometry;
 using Status = px4_msgs::msg::VehicleStatus;
 using Clock = std::chrono::steady_clock;
@@ -167,6 +169,8 @@ public:
                     attitudes_.pop_front();
             }, options);
         const std::string prefix = ns_.empty() ? "/" : "/" + ns_ + "/";
+        residual_ = node.create_publisher<Residual>(prefix + "lio/residual_cm", px4_qos);
+        residual_rms_ = node.create_publisher<Residual>(prefix + "lio/residual_rms_cm", px4_qos);
         residual_request_ = node.create_publisher<std_msgs::msg::Header>(
             prefix + "nmpc/planner/residual_land_request", 1);
         direct_publish_ = node.declare_parameter<bool>("flight_output.direct_publish", true);
@@ -346,6 +350,18 @@ private:
                     request.stamp = rclcpp::Time(next_boundary_);
                     residual_request_->publish(request);
                 }
+                const auto publish = [&](const auto& publisher, const auto& value) {
+                    if (!value || !publisher->get_subscription_count()) return;
+                    Residual msg;
+                    msg.header.stamp = rclcpp::Time(next_boundary_);
+                    msg.header.frame_id = "local_frd";
+                    msg.vector.x = value->x();
+                    msg.vector.y = value->y();
+                    msg.vector.z = value->z();
+                    publisher->publish(msg);
+                };
+                publish(residual_, result.residual_cm);
+                publish(residual_rms_, result.residual_rms_cm);
                 next_boundary_ += window;
             }
             if (stamp != next_boundary_ - window)
@@ -356,6 +372,7 @@ private:
         previous_velocity_ = velocity;
     }
 
+    rclcpp::Publisher<Residual>::SharedPtr residual_, residual_rms_;
     lio_output::PositionConsistency consistency_;
     int64_t previous_stamp_{0}, next_boundary_{0};
     Vector previous_position_{Vector::Zero()}, previous_velocity_{Vector::Zero()};

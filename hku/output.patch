@@ -262,3 +262,19 @@
      rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect_;
      rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap_;
      rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped_;
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -990,0 +991,2 @@
++        if (runtime_pos_log && !fp)
++            RCLCPP_WARN(this->get_logger(), "Cannot write position log %s", pos_log_dir.c_str());
+@@ -1045 +1047 @@
+-        fclose(fp);
++        if (fp) fclose(fp);
+@@ -1203 +1205 @@
+-                dump_lio_state_to_log(fp);
++                if (fp) dump_lio_state_to_log(fp);
+@@ -1283,0 +1286,4 @@
++        if (!fp2) {
++            std::cerr << "Cannot write timing log " << log_dir << std::endl;
++            return 0;
++        }

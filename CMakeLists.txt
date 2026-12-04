@@ -155,6 +155,17 @@ if(BUILD_TESTING)
   set_tests_properties(flight_residual_transport PROPERTIES TIMEOUT 20
     ENVIRONMENT "ROS_DOMAIN_ID=94;ROS_LOCALHOST_ONLY=1")
 
+  add_executable(flight_sync_transport test/flight_sync_transport.cpp)
+  target_include_directories(flight_sync_transport PRIVATE include)
+  target_link_libraries(flight_sync_transport flight_odometry_output)
+  ament_target_dependencies(flight_sync_transport rclcpp nav_msgs px4_msgs std_msgs)
+  foreach(mode direct queued)
+    add_test(NAME flight_sync_${mode} COMMAND flight_sync_transport ${mode})
+    set_tests_properties(flight_sync_${mode} PROPERTIES
+      TIMEOUT 30 RESOURCE_LOCK flight_sync_domain
+      ENVIRONMENT "ROS_DOMAIN_ID=95;ROS_LOCALHOST_ONLY=1;ROS_HOME=${CMAKE_CURRENT_BINARY_DIR}/Testing/flight_sync_${mode}")
+  endforeach()
+
   add_executable(frame_imu_test test/frame_imu_test.cpp)
   target_include_directories(frame_imu_test PRIVATE include)
   ament_target_dependencies(frame_imu_test rclcpp sensor_msgs)

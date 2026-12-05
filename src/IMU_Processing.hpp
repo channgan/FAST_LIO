@@ -35,6 +35,7 @@ class ImuProcess
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
   ImuProcess();
+  double acceleration_scale_for_prediction() const { return G_m_s2 / mean_acc.norm(); }
   ~ImuProcess();
   
   void Reset();

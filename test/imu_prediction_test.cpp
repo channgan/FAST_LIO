@@ -1,0 +1,55 @@
+#include "imu_prediction.hpp"
+#include <cassert>
+#include <iostream>
+
+int main() {
+    using P = fast_lio::ImuPrediction;
+    using V = P::V;
+    const int64_t zero = 1000000000;
+    P predictor;
+    P::State init;
+    init.ns = zero;
+    init.gravity = V(0, 0, -9.81);
+    init.accel_scale = 9.81;
+    init.accel_bias = V(.2, 0, 0);
+    const auto input = [&](int64_t ns) { return P::Sample{ns, V(1.2 / 9.81, 0, 1), V::Zero()}; };
+    assert(predictor.anchor(init, input(zero)));
+    P::Output out;
+    int count = 0;
+    for (int i=1; i<=40; ++i) {
+        const auto ns = zero+i*5000000;
+        assert(predictor.push(input(ns)));
+        if (predictor.predict(ns, out)) {
+            ++count;
+            assert(out.state.ns == zero + count*10000000);
+        }
+    }
+    assert(count == 20);
+    assert(std::abs(out.state.position.x()-.02) < 1e-12);
+    assert(std::abs(out.state.velocity.x()-.20) < 1e-12);
+    assert(out.state.position.z() == 0.);
+    assert(!predictor.predict(zero+200000000, out));
+    assert(!predictor.predict(zero+300000000, out));
+    // An older scan can become the new anchor; replay queued IMU to now.
+    init.ns = zero+180000000;
+    init.position.x() = .5;
+    assert(predictor.anchor(init,input(init.ns)));
+    assert(predictor.push(input(zero+210000000)));
+    assert(predictor.predict(zero+210000000,out));
+    assert(std::abs(out.state.position.x()-.50045) < 1e-12);
+    assert(!predictor.push(input(zero+205000000)));
+    assert(predictor.push(input(zero+250000000)));
+    assert(!predictor.predict(zero+250000000,out));
+    P rot;
+    init.ns = zero;
+    init.position.setZero(); init.accel_bias.setZero(); init.gyro_bias = V(0,0,.1);
+    auto spin = [](int64_t ns) { return P::Sample{ns, V(0,0,1.), V(0,0,1.1)}; };
+    assert(rot.anchor(init,spin(zero)));
+    for(int i=1;i<=20;++i){
+        auto ns=zero+i*5000000; assert(rot.push(spin(ns))); rot.predict(ns,out);
+    }
+    assert(std::abs(Eigen::AngleAxisd(out.state.rotation).angle()-.1)<1e-12);
+    assert(out.state.position.norm()<1e-10);
+    assert(std::abs(out.angular_body.z()-1.)<1e-12);
+    std::cout << "100 Hz cadence, acceleration, gravity/bias, delayed reanchor, yaw, invalid input, and gap checks passed\n";
+}

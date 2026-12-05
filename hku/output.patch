@@ -278,3 +278,50 @@
 +            std::cerr << "Cannot write timing log " << log_dir << std::endl;
 +            return 0;
 +        }
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -703,7 +703,12 @@
+         twist.angular.x = gyro->angular_velocity.x - state_point.bg.x();
+         twist.angular.y = gyro->angular_velocity.y - state_point.bg.y();
+         twist.angular.z = gyro->angular_velocity.z - state_point.bg.z();
+-        if (flight_output) flight_output->submit(odomAftMapped);
++        if (flight_output) {
++            flight_output->prediction_anchor(odomAftMapped, *gyro, state_point.ba, state_point.bg,
++                V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
++                p_imu->acceleration_scale_for_prediction());
++            flight_output->submit(odomAftMapped);
++        }
+     } else {
+         twist.angular.x = twist.angular.y = twist.angular.z = std::numeric_limits<double>::quiet_NaN();
+     }
+--- a/src/IMU_Processing.hpp
++++ b/src/IMU_Processing.hpp
+@@ -34,6 +34,7 @@
+   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+ 
+   ImuProcess();
++  double acceleration_scale_for_prediction() const { return G_m_s2 / mean_acc.norm(); }
+   ~ImuProcess();
+   
+   void Reset();
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -704,7 +704,7 @@
+         twist.angular.y = gyro->angular_velocity.y - state_point.bg.y();
+         twist.angular.z = gyro->angular_velocity.z - state_point.bg.z();
+         if (flight_output) {
+-            flight_output->prediction_anchor(odomAftMapped, *gyro, state_point.ba, state_point.bg,
++            flight_output->prediction_anchor(pubOdomAftMapped, odomAftMapped, *gyro, state_point.ba, state_point.bg,
+                 V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
+                 p_imu->acceleration_scale_for_prediction());
+             flight_output->submit(odomAftMapped);
+@@ -712,7 +712,8 @@
+     } else {
+         twist.angular.x = twist.angular.y = twist.angular.z = std::numeric_limits<double>::quiet_NaN();
+     }
+-    pubOdomAftMapped->publish(odomAftMapped);
++    if (!flight_output || !flight_output->prediction_enabled())
++        pubOdomAftMapped->publish(odomAftMapped);
+     auto P = kf.get_P();
+     for (int i = 0; i < 6; i ++)
+     {

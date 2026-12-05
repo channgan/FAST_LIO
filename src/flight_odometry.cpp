@@ -11,6 +11,7 @@
 #include <rcpputils/filesystem_helper.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -133,6 +134,7 @@ Attitude::ConstSharedPtr nearest_attitude(const std::deque<Attitude::ConstShared
 
 class FlightOdometry::Impl {
 public:
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     Impl(rclcpp::Node& node, TimingSink timing, CountSink counts) : node_(node), timing_(std::move(timing)), counts_(std::move(counts))
     {
         const auto depth = node.declare_parameter<int>("flight_output.queue_depth", 32);
@@ -180,11 +182,51 @@ public:
             if (!send_log_) throw std::runtime_error("Cannot open send timing log: " + path);
             send_log_ << "scan_end_ns,start_ns,publish_ns,returned_ns\n";
         }
+        if (node.declare_parameter<bool>("flight_output.prediction_100hz", false)) {
+            if (node.get_parameter("common.time_sync_en").as_bool() ||
+                node.get_parameter("use_sim_time").as_bool())
+                throw std::invalid_argument("100 Hz prediction needs fixed IMU offset and real clock");
+            const double offset = node.get_parameter("common.time_offset_lidar_to_imu").as_double();
+            if (!std::isfinite(offset) || std::abs(offset) > 10.)
+                throw std::invalid_argument("invalid prediction IMU offset");
+            imu_offset_ns_ = std::llround(offset * 1e9);
+            pred_ev_ = node.create_publisher<Ev>(fmu + "in/vehicle_lio_prediction", rclcpp::SensorDataQoS().keep_last(1));
+            pred_local_ = node.create_publisher<Raw>(prefix + "lio/imu_prediction", rclcpp::SensorDataQoS().keep_last(1));
+            pred_group_ = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+            rclcpp::SubscriptionOptions prediction_options;
+            prediction_options.callback_group = pred_group_;
+            pred_imu_ = node.create_subscription<sensor_msgs::msg::Imu>(
+                node.get_parameter("common.imu_topic").as_string(), rclcpp::SensorDataQoS().keep_last(30),
+                [this](sensor_msgs::msg::Imu::ConstSharedPtr msg) {
+                    try { predict_imu(*msg); }
+                    catch (const std::exception& e) {
+                        if (rclcpp::ok())
+                            RCLCPP_ERROR_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000, "LIO prediction: %s", e.what());
+                    }
+                }, prediction_options);
+            rclcpp::ExecutorOptions ex_options;
+            ex_options.context = node.get_node_base_interface()->get_context();
+            pred_executor_.reset(new rclcpp::executors::SingleThreadedExecutor(ex_options));
+            pred_executor_->add_callback_group(pred_group_, node.get_node_base_interface());
+        }
         if (!direct_publish_) worker_ = std::thread([this] { run(); });
+        try {
+            if (pred_executor_) pred_worker_ = std::thread([this] {
+                while (!pred_stop_ && rclcpp::ok(node_.get_node_base_interface()->get_context()))
+                    pred_executor_->spin_once(std::chrono::milliseconds(10));
+            });
+        } catch (...) {
+            stop_workers();
+            throw;
+        }
     }
 
-    ~Impl()
+    ~Impl() { stop_workers(); }
+
+    void stop_workers()
     {
+        pred_stop_ = true;
+        if (pred_worker_.joinable()) pred_worker_.join();
         {
             std::lock_guard<std::mutex> guard(queue_mutex_);
             stopping_ = true;
@@ -192,6 +234,85 @@ public:
         }
         wake_.notify_one();
         if (worker_.joinable()) worker_.join();
+    }
+
+    using Imu = sensor_msgs::msg::Imu;
+    static ImuPrediction::Sample sample_of(const Imu& imu, int64_t stamp)
+    {
+        const auto& a = imu.linear_acceleration;
+        const auto& w = imu.angular_velocity;
+        return {stamp, {a.x, a.y, a.z}, {w.x, w.y, w.z}};
+    }
+
+    void prediction_anchor(const Raw& m, const Imu& imu, const Vector& ba, const Vector& bg,
+                           const Vector& gravity, double scale)
+    {
+        if (!pred_ev_) return;
+        const auto& p = m.pose.pose.position;
+        const auto& q = m.pose.pose.orientation;
+        const auto& v = m.twist.twist.linear;
+        ImuPrediction::State s;
+        s.ns = rclcpp::Time(m.header.stamp).nanoseconds();
+        if (s.ns != rclcpp::Time(imu.header.stamp).nanoseconds()) return;
+        s.position = Vector(p.x, p.y, p.z);
+        s.rotation = Quaternion(q.w, q.x, q.y, q.z);
+        s.velocity = s.rotation * Vector(v.x, v.y, v.z);
+        s.accel_bias = ba; s.gyro_bias = bg; s.gravity = gravity; s.accel_scale = scale;
+        std::lock_guard<std::mutex> guard(pred_mutex_);
+        prediction_.anchor(s, sample_of(imu, s.ns));
+    }
+
+    void predict_imu(const Imu& imu)
+    {
+        const int64_t stamp = rclcpp::Time(imu.header.stamp).nanoseconds() - imu_offset_ns_;
+        const int64_t now = node_.now().nanoseconds();
+        if (stamp <= 0 || now < stamp || now - stamp > 30000000) return;
+        ImuPrediction::Output p;
+        Transform local_from_world;
+        uint8_t reset_counter;
+        int64_t reference_stamp;
+        {
+            std::lock_guard<std::mutex> guard(pred_mutex_);
+            if (!prediction_.push(sample_of(imu, stamp)) || !prediction_.predict(now, p)) return;
+            local_from_world = pred_local_from_world_;
+            reset_counter = pred_reset_;
+            reference_stamp = pred_reference_ns_;
+        }
+        Raw msg;
+        msg.header.stamp = rclcpp::Time(p.state.ns, node_.get_clock()->get_clock_type());
+        msg.header.frame_id = "camera_init";
+        msg.child_frame_id = "body";
+        auto& pos = msg.pose.pose.position;
+        auto& ori = msg.pose.pose.orientation;
+        const auto& rot = p.state.rotation;
+        pos.x = p.state.position.x(); pos.y = p.state.position.y(); pos.z = p.state.position.z();
+        ori.w = rot.w(); ori.x = rot.x(); ori.y = rot.y(); ori.z = rot.z();
+        const Vector v = rot.conjugate() * p.state.velocity;
+        auto& twist = msg.twist.twist;
+        twist.linear.x = v.x(); twist.linear.y = v.y(); twist.linear.z = v.z();
+        twist.angular.x = p.angular_body.x(); twist.angular.y = p.angular_body.y(); twist.angular.z = p.angular_body.z();
+        msg.pose.covariance.fill(std::numeric_limits<double>::quiet_NaN());
+        msg.twist.covariance.fill(std::numeric_limits<double>::quiet_NaN());
+        pred_local_->publish(msg);
+        if (reference_stamp <= 0 || now - reference_stamp > 250000000 ||
+            now < reference_stamp || !pred_ev_->get_subscription_count()) return;
+        BodyState body;
+        if (!body_state(msg, imu_from_fc_, body)) return;
+        const Transform local_from_flu = local_from_world * body.world_from_fc;
+        const Quaternion out_q(local_from_flu.linear() * flight::flu_frd());
+        Ev out;
+        out.timestamp = static_cast<uint64_t>(now / 1000);
+        out.timestamp_sample = static_cast<uint64_t>(p.state.ns / 1000);
+        out.pose_frame = Ev::POSE_FRAME_FRD;
+        out.velocity_frame = Ev::VELOCITY_FRAME_BODY_FRD;
+        out.position = float_array(local_from_flu.translation());
+        out.q = {{float(out_q.w()), float(out_q.x()), float(out_q.y()), float(out_q.z())}};
+        out.velocity = float_array(flight::flu_frd() * body.linear_fc);
+        out.angular_velocity = float_array(flight::flu_frd() * body.angular_fc);
+        out.position_variance.fill(std::numeric_limits<float>::quiet_NaN());
+        out.orientation_variance = out.velocity_variance = out.position_variance;
+        out.reset_counter = reset_counter;
+        pred_ev_->publish(out);
     }
 
     void submit(const Raw& m)
@@ -324,6 +445,12 @@ private:
         out.reset_counter = reset_counter_;
         published = steady_ns();
         ev_->publish(out);
+        if (pred_ev_) {
+            std::lock_guard<std::mutex> guard(pred_mutex_);
+            pred_reference_ns_ = static_cast<int64_t>(sample) * 1000;
+            pred_reset_ = reset_counter_;
+            pred_local_from_world_ = local_from_world_;
+        }
         returned = steady_ns();
         count("px4.published");
         check_residual(m, local_from_flu.translation(), local_from_flu.linear() * body.linear_fc);
@@ -403,9 +530,27 @@ private:
     size_t overwrites_ = 0, reported_overwrites_ = 0;
     bool stopping_ = false;
     std::thread worker_;
+    ImuPrediction prediction_;
+    std::mutex pred_mutex_;
+    int64_t imu_offset_ns_{}, pred_reference_ns_{};
+    Transform pred_local_from_world_{Transform::Identity()};
+    uint8_t pred_reset_{};
+    rclcpp::Publisher<Raw>::SharedPtr pred_local_;
+    rclcpp::Publisher<Ev>::SharedPtr pred_ev_;
+    rclcpp::Subscription<Imu>::SharedPtr pred_imu_;
+    rclcpp::CallbackGroup::SharedPtr pred_group_;
+    std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> pred_executor_;
+    std::atomic<bool> pred_stop_{false};
+    std::thread pred_worker_;
 };
 
 FlightOdometry::FlightOdometry(rclcpp::Node& node, TimingSink timing, CountSink counts) : impl_(new Impl(node, std::move(timing), std::move(counts))) {}
 FlightOdometry::~FlightOdometry() = default;
 void FlightOdometry::submit(const nav_msgs::msg::Odometry& msg) { impl_->submit(msg); }
+void FlightOdometry::prediction_anchor(const nav_msgs::msg::Odometry& msg, const sensor_msgs::msg::Imu& imu,
+                                      const ImuPrediction::V& ba, const ImuPrediction::V& bg,
+                                      const ImuPrediction::V& gravity, double scale)
+{
+    impl_->prediction_anchor(msg, imu, ba, bg, gravity, scale);
+}
 } // namespace fast_lio

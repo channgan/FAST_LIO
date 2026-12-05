@@ -764,7 +764,12 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
         twist.angular.x = gyro.x - state_point.bg.x();
         twist.angular.y = gyro.y - state_point.bg.y();
         twist.angular.z = gyro.z - state_point.bg.z();
-        if (external_observation) external_observation->submit(odomAftMapped);
+        if (external_observation) {
+            external_observation->prediction_anchor(odomAftMapped, *imu, state_point.ba, state_point.bg,
+                V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
+                p_imu->acceleration_scale_for_prediction());
+            external_observation->submit(odomAftMapped);
+        }
     }
     if (!external_observation) count_output("px4.disabled");
     else if (!imu || rclcpp::Time(imu->header.stamp) != Measures.lidar_end_stamp)

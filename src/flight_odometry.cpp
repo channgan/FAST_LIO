@@ -1,4 +1,5 @@
 #include "flight_odometry.hpp"
+#include "imu_prediction.hpp"
 #include <odom_variance_bridge/position_consistency.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
@@ -267,21 +268,35 @@ public:
     void predict_imu(const Imu& imu)
     {
         const int64_t stamp = rclcpp::Time(imu.header.stamp).nanoseconds() - imu_offset_ns_;
-        const int64_t now = node_.now().nanoseconds();
-        if (stamp <= 0 || now < stamp || now - stamp > 30000000) return;
-        ImuPrediction::Output p;
-        Transform local_from_world;
-        uint8_t reset_counter;
-        int64_t reference_stamp;
-        rclcpp::Publisher<Raw>::SharedPtr local_pub;
+        if (stamp <= 0 || stamp > node_.now().nanoseconds()) return;
         {
             std::lock_guard<std::mutex> guard(pred_mutex_);
-            if (!prediction_.push(sample_of(imu, stamp)) || !prediction_.predict(now, p)) return;
-            local_from_world = pred_local_from_world_;
-            reset_counter = pred_reset_;
-            reference_stamp = pred_reference_ns_;
-            local_pub = pred_local_;
+            // Late samples still describe real motion between the scan and a fresh output.
+            if (!prediction_.push(sample_of(imu, stamp))) return;
         }
+        for (;;) {
+            const int64_t now = node_.now().nanoseconds();
+            ImuPrediction::Output p;
+            Transform local_from_world;
+            uint8_t reset_counter;
+            int64_t reference_stamp;
+            rclcpp::Publisher<Raw>::SharedPtr local_pub;
+            {
+                std::lock_guard<std::mutex> guard(pred_mutex_);
+                if (!prediction_.predict(now, p)) return;
+                local_from_world = pred_local_from_world_;
+                reset_counter = pred_reset_;
+                reference_stamp = pred_reference_ns_;
+                local_pub = pred_local_;
+            }
+            publish_prediction(p, now, local_pub, local_from_world, reference_stamp, reset_counter);
+        }
+    }
+
+    void publish_prediction(const ImuPrediction::Output& p, int64_t now,
+                            const rclcpp::Publisher<Raw>::SharedPtr& local_pub,
+                            const Transform& local_from_world, int64_t reference_stamp, uint8_t reset_counter)
+    {
         Raw msg;
         msg.header.stamp = rclcpp::Time(p.state.ns, node_.get_clock()->get_clock_type());
         msg.header.frame_id = "camera_init";
@@ -297,7 +312,10 @@ public:
         twist.angular.x = p.angular_body.x(); twist.angular.y = p.angular_body.y(); twist.angular.z = p.angular_body.z();
         msg.pose.covariance.fill(std::numeric_limits<double>::quiet_NaN());
         msg.twist.covariance.fill(std::numeric_limits<double>::quiet_NaN());
-        if (local_pub) local_pub->publish(msg);
+        if (local_pub) {
+            local_pub->publish(msg);
+            count("lio.published");
+        }
         if (reference_stamp <= 0 || now - reference_stamp > 250000000 ||
             now < reference_stamp || !ev_->get_subscription_count()) return;
         BodyState body;
@@ -317,6 +335,7 @@ public:
         out.orientation_variance = out.velocity_variance = out.position_variance;
         out.reset_counter = reset_counter;
         ev_->publish(out);
+        count("px4.published");
     }
 
     void submit(const Raw& m)

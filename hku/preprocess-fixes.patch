@@ -1,0 +1,99 @@
+--- a/src/preprocess.cpp
++++ b/src/preprocess.cpp
+@@ -2,6 +2,7 @@
+
+ #include <pcl/common/common.h>
+
++#include <algorithm>
+ #include <cmath>
+
+ #define RETURN0 0x00
+@@ -14,7 +15,7 @@
+   SCAN_RATE = 10;
+   group_size = 8;
+   disA = 0.01;
+-  disA = 0.1;  // B?
++  disB = 0.1;
+   p2l_ratio = 225;
+   limit_maxmid = 6.25;
+   limit_midmin = 6.25;
+@@ -99,9 +100,7 @@
+   pl_surf.clear();
+   pl_corn.clear();
+   pl_full.clear();
+-  double t1 = omp_get_wtime();
+-  int plsize = msg->point_num;
+-  // cout<<"plsie: "<<plsize<<endl;
++  size_t plsize = std::min<size_t>(msg->point_num, msg->points.size());
+
+   pl_corn.reserve(plsize);
+   pl_surf.reserve(plsize);
+@@ -128,9 +127,9 @@
+         pl_full[i].curvature =
+             msg->points[i].offset_time / float(1000000);  // use curvature as time of each laser points
+
+-        bool is_new = false;
+-        if ((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7) || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7) ||
+-            (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7))
++        const auto& previous = msg->points[i - 1];
++        if ((std::abs(pl_full[i].x - previous.x) > 1e-7) || (std::abs(pl_full[i].y - previous.y) > 1e-7) ||
++            (std::abs(pl_full[i].z - previous.z) > 1e-7))
+         {
+           pl_buff[msg->points[i].line].push_back(pl_full[i]);
+         }
+@@ -182,9 +181,10 @@
+           pl_full[i].curvature = msg->points[i].offset_time /
+                                  float(1000000);  // use curvature as time of each laser points, curvature unit: ms
+
+-          if (((abs(pl_full[i].x - pl_full[i - 1].x) > 1e-7)
+-              || (abs(pl_full[i].y - pl_full[i - 1].y) > 1e-7)
+-              || (abs(pl_full[i].z - pl_full[i - 1].z) > 1e-7))
++          const auto& previous = msg->points[i - 1];
++          if (((std::abs(pl_full[i].x - previous.x) > 1e-7)
++              || (std::abs(pl_full[i].y - previous.y) > 1e-7)
++              || (std::abs(pl_full[i].z - previous.z) > 1e-7))
+               && (pl_full[i].x * pl_full[i].x + pl_full[i].y * pl_full[i].y + pl_full[i].z * pl_full[i].z > (blind * blind)))
+           {
+             pl_surf.push_back(pl_full[i]);
+@@ -609,7 +609,7 @@
+   }
+   uint head = 0;
+
+-  while (types[head].range < blind)
++  while (head < pl.size() && types[head].range < blind)
+   {
+     head++;
+   }
+@@ -776,7 +776,8 @@
+       }
+     }
+
+-    types[i].intersect = vecs[Prev].dot(vecs[Next]) / vecs[Prev].norm() / vecs[Next].norm();
++    if (types[i - 1].range >= blind && types[i + 1].range >= blind)
++      types[i].intersect = vecs[Prev].dot(vecs[Next]) / vecs[Prev].norm() / vecs[Next].norm();
+     if (types[i].edj[Prev] == Nr_nor && types[i].edj[Next] == Nr_zero && types[i].dista > 0.0225 &&
+         types[i].dista > 4 * types[i - 1].dista)
+     {
+@@ -947,9 +948,6 @@
+
+   for (;;)
+   {
+-    if ((i_cur >= pl.size()) || (i_nex >= pl.size()))
+-      break;
+-
+     if (types[i_nex].range < blind)
+     {
+       curr_direct.setZero();
+@@ -963,6 +961,12 @@
+     {
+       break;
+     }
++    if (i_nex + 1 == pl.size())
++    {
++      // The scan line ended before this group reached its minimum length.
++      curr_direct.setZero();
++      return 0;
++    }
+     disarr.push_back(types[i_nex].dista);
+     i_nex++;
+   }

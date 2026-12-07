@@ -3,10 +3,10 @@
 #include <memory>
 #include <chrono>
 #include <functional>
+#include <Eigen/Core>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <rclcpp/publisher.hpp>
-#include "imu_prediction.hpp"
 
 namespace rclcpp { class Node; }
 
@@ -33,8 +33,8 @@ public:
     bool prediction_enabled() const;
     void prediction_anchor(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr&,
                            const nav_msgs::msg::Odometry&, const sensor_msgs::msg::Imu&,
-                           const ImuPrediction::V& ba, const ImuPrediction::V& bg,
-                           const ImuPrediction::V& gravity, double scale);
+                           const Eigen::Vector3d& ba, const Eigen::Vector3d& bg,
+                           const Eigen::Vector3d& gravity, double scale);
 
 private:
     class Impl;

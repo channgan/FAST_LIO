@@ -1,0 +1,33 @@
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -708,11 +708,18 @@
+         twist.angular.x = gyro->angular_velocity.x - state_point.bg.x();
+         twist.angular.y = gyro->angular_velocity.y - state_point.bg.y();
+         twist.angular.z = gyro->angular_velocity.z - state_point.bg.z();
+-        if (flight_output) flight_output->submit(odomAftMapped);
++        if (flight_output) {
++            flight_output->prediction_anchor(pubOdomAftMapped, odomAftMapped, *gyro,
++                state_point.ba, state_point.bg,
++                V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
++                p_imu->acceleration_scale_for_prediction());
++            flight_output->submit(odomAftMapped);
++        }
+     } else {
+         twist.angular.x = twist.angular.y = twist.angular.z = std::numeric_limits<double>::quiet_NaN();
+     }
+-    pubOdomAftMapped->publish(odomAftMapped);
++    if (!flight_output || !flight_output->prediction_enabled())
++        pubOdomAftMapped->publish(odomAftMapped);
+ 
+     geometry_msgs::msg::TransformStamped trans;
+     trans.header.frame_id = "camera_init";
+--- a/src/IMU_Processing.hpp
++++ b/src/IMU_Processing.hpp
+@@ -34,6 +34,7 @@
+   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+ 
+   ImuProcess();
++  double acceleration_scale_for_prediction() const { return G_m_s2 / mean_acc.norm(); }
+   ~ImuProcess();
+   
+   void Reset();

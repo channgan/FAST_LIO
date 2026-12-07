@@ -22,6 +22,7 @@ public:
     struct Output { State state; V angular_body; };
 
     static constexpr int64_t period_ns = 10000000;
+    static constexpr int64_t freshness_ns = 30000000;
 
     bool push(Sample s) {
         if (s.ns <= 0 || !s.accel.allFinite() || !s.gyro.allFinite()) return false;
@@ -50,13 +51,15 @@ public:
         return true;
     }
 
-    // At most one new 100 Hz lattice point per invocation, never guess ahead of IMU data.
+    // Drain the covered grid in order. A delayed callback may cover several fresh samples.
     bool predict(int64_t now, Output& out) {
         if (!anchor_.ns || history_.empty()) return false;
         const auto latest = history_.back().ns;
-        if (now < latest || now - latest > 30000000 || now - anchor_.ns > 250000000) return false;
-        const auto target = latest - latest % period_ns;
-        if (target <= anchor_.ns || target <= last_output_) return false;
+        if (now < latest || now - latest > freshness_ns || now - anchor_.ns > 250000000) return false;
+        const auto after_anchor_or_output = (std::max(anchor_.ns, last_output_) / period_ns + 1) * period_ns;
+        const auto first_fresh = ((now - freshness_ns + period_ns - 1) / period_ns) * period_ns;
+        const auto target = std::max(after_anchor_or_output, first_fresh);
+        if (target > latest) return false;
         auto state = anchor_;
         Sample prev = anchor_imu_;
         for (const Sample& cur : history_) {

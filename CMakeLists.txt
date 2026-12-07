@@ -127,7 +127,8 @@ endif()
 ament_target_dependencies(fastlio_mapping ${dependencies})
 
 set(hku_dir "${CMAKE_CURRENT_BINARY_DIR}/hku")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS hku/prepare.sh hku/output.patch)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  hku/prepare.sh hku/output.patch hku/covariance-fix.patch hku/preprocess-fixes.patch hku/prediction.patch)
 execute_process(COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/hku/prepare.sh" "${hku_dir}"
                 RESULT_VARIABLE hku_result)
 if(NOT hku_result EQUAL 0)
@@ -176,6 +177,12 @@ if(BUILD_TESTING)
   ament_target_dependencies(frame_imu_test rclcpp sensor_msgs)
   add_test(NAME frame_imu COMMAND frame_imu_test)
 
+  add_executable(hku_preprocess_test test/hku_preprocess_test.cpp ${hku_dir}/src/preprocess.cpp)
+  target_include_directories(hku_preprocess_test PRIVATE ${hku_dir}/src ${PCL_INCLUDE_DIRS})
+  target_link_libraries(hku_preprocess_test ${PCL_LIBRARIES})
+  ament_target_dependencies(hku_preprocess_test rclcpp pcl_conversions sensor_msgs livox_ros_driver2)
+  add_test(NAME hku_preprocess COMMAND hku_preprocess_test)
+
   add_executable(constraint_selection_test test/constraint_selection_test.cpp src/constraint_selection.cpp)
   add_executable(plane_map_test test/plane_map_test.cpp src/plane_map.cpp)
   add_executable(adaptive_scan_test test/adaptive_scan_test.cpp)
@@ -196,5 +203,7 @@ install(
   DIRECTORY config launch rviz
   DESTINATION share/${PROJECT_NAME}
 )
+install(FILES "${hku_dir}/config/mid360.yaml"
+  DESTINATION share/${PROJECT_NAME}/config/hku COMPONENT hku_config)
 
 ament_package()

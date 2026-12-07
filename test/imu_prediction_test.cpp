@@ -40,6 +40,29 @@ int main() {
     assert(!predictor.push(input(zero+205000000)));
     assert(predictor.push(input(zero+250000000)));
     assert(!predictor.predict(zero+250000000,out));
+
+    // Delayed delivery must keep the integration history and emit only fresh, covered grid times.
+    P delayed;
+    init.ns = zero;
+    init.position.setZero();
+    assert(delayed.anchor(init, input(zero)));
+    const auto now = zero + 85000000;
+    for (int i = 1; i <= 10; ++i) {
+        assert(delayed.push(input(zero + i * 5000000)));
+        assert(!delayed.predict(now, out));
+    }
+    assert(delayed.push(input(zero + 75000000)));
+    for (const int64_t ms : {60, 70}) {
+        assert(delayed.predict(now, out));
+        assert(out.state.ns == zero + ms * 1000000);
+        const double dt = ms * .001;
+        assert(std::abs(out.state.position.x() - .5 * dt * dt) < 1e-10);
+    }
+    assert(!delayed.predict(now, out));
+    assert(delayed.push(input(zero + 80000000)));
+    assert(delayed.predict(now, out));
+    assert(out.state.ns == zero + 80000000);
+    assert(!delayed.predict(now, out));
     P rot;
     init.ns = zero;
     init.position.setZero(); init.accel_bias.setZero(); init.gyro_bias = V(0,0,.1);

@@ -47,6 +47,7 @@
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
 #include "flight_odometry.hpp"
+#include "pose_covariance.hpp"
 #include "update_plane_display.hpp"
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <map>
@@ -746,12 +747,8 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     odomAftMapped.child_frame_id = "body";
     odomAftMapped.header.stamp = Measures.lidar_end_stamp;
     set_posestamp(odomAftMapped.pose);
-    // Position errors are in camera_init; the filter's right-multiplicative rotation errors are in body.
-    Eigen::Matrix<double, 6, 6> to_fixed_axes = Eigen::Matrix<double, 6, 6>::Identity();
-    to_fixed_axes.bottomRightCorner<3, 3>() = state_point.rot.toRotationMatrix();
-    Eigen::Map<Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> pose_covariance(
-        odomAftMapped.pose.covariance.data());
-    pose_covariance = to_fixed_axes * kf.get_P().topLeftCorner<6, 6>() * to_fixed_axes.transpose();
+    fast_lio::set_pose_covariance(odomAftMapped.pose.covariance, kf.get_P().topLeftCorner<6, 6>(),
+                                  state_point.rot.toRotationMatrix());
     const Eigen::Vector3d body_velocity = state_point.rot.toRotationMatrix().transpose() * state_point.vel;
     auto& twist = odomAftMapped.twist.twist;
     twist.linear.x = body_velocity.x();
@@ -774,9 +771,10 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     if (!external_observation) count_output("px4.disabled");
     else if (!imu || rclcpp::Time(imu->header.stamp) != Measures.lidar_end_stamp)
         count_output("px4.frame_end_imu_missing");
-    if (!external_observation || !external_observation->prediction_enabled())
+    if (!external_observation || !external_observation->prediction_enabled()) {
         pubOdomAftMapped->publish(odomAftMapped);
-    count_output("lio.published");
+        count_output("lio.published");
+    }
 
     geometry_msgs::msg::TransformStamped trans;
     trans.header.frame_id = "camera_init";

@@ -559,9 +559,12 @@ private:
             return fault_reported_ ? -1 : 0;
         }
         const bool airborne = arming_.value == Status::ARMING_STATE_ARMED && !landed_.value;
-        monitor.update_world(stamp_ns, out.reset_counter, position, velocity, airborne, lidar_corrected);
+        // Trigger only from the stream actually sent to PX4. With prediction
+        // enabled, scan-end samples supply independent evidence of health.
+        const bool published_stream = prediction == prediction_enabled_;
+        monitor.update_world(stamp_ns, out.reset_counter, position, velocity, airborne && published_stream, lidar_corrected);
         if (monitor.failed()) fault_reported_ = true;
-        if (prediction == prediction_enabled_ && residual_window_->get_subscription_count()) {
+        if (published_stream && residual_window_->get_subscription_count()) {
             for (const auto& window : monitor.completed_windows()) publish_window(window);
         }
         return fault_reported_ ? -1 : scan_monitor_.quality();

@@ -26,7 +26,7 @@ public:
     FlightOdometry& operator=(const FlightOdometry&) = delete;
 
     // Submit one scan-end pose (laser-corrected or IMU-propagated) and its measured body twist.
-    // Only laser-corrected samples provide independent position/velocity consistency evidence.
+    // Every sample can expose inconsistency. Only laser-corrected windows can confirm health.
     void submit(const nav_msgs::msg::Odometry& scan, bool lidar_corrected = false);
 
 private:

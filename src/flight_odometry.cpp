@@ -375,14 +375,11 @@ private:
         out.orientation_variance = out.velocity_variance = out.position_variance;
         out.reset_counter = reset_counter_;
         const Vector world_velocity = local_from_flu.linear() * body.linear_fc;
-        if (can_check && lidar_corrected) {
-            const auto result = monitor_.update_world(rclcpp::Time(m.header.stamp).nanoseconds(), reset_counter_,
-                                                       local_from_flu.translation(), world_velocity, airborne_armed);
+        if (can_check) {
+            monitor_.update_world(rclcpp::Time(m.header.stamp).nanoseconds(), reset_counter_,
+                                  local_from_flu.translation(), world_velocity, airborne_armed, lidar_corrected);
             if (residual_window_->get_subscription_count()) {
-                const auto& transition = monitor_.transition_window();
-                if (transition && (!result.completed_window || transition->end_ns != result.completed_window->end_ns))
-                    publish_window(*transition);
-                if (result.completed_window) publish_window(*result.completed_window);
+                for (const auto& window : monitor_.completed_windows()) publish_window(window);
             }
         } else {
             monitor_.interrupt();

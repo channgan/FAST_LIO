@@ -87,7 +87,7 @@ int main(int argc, char** argv)
             position += .035;  // 7 cm per axis per 100 ms, 9.9 cm in 3D.
         scan.pose.pose.position.x = scan.pose.pose.position.y = position;
         // Smooth IMU-only propagation on the ground cannot clear the flight fault.
-        output.submit(scan, frame < 51 || frame >= 57);
+        output.submit(scan, frame < 42 || frame >= 57);
         if (!wait_for([&] { return last.timestamp_sample == us; })) return 1;
         if ((frame < 46 && last.quality < 0)
             || ((frame == 4 || frame == 40 || frame == 61) && last.quality != 1)

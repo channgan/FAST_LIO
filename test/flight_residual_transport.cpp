@@ -55,13 +55,13 @@ int main(int argc, char** argv)
     const auto base_ns = node->now().nanoseconds() - 1000000;
     const auto start = std::chrono::steady_clock::now();
     double position = 0.;
-    for (int frame = 0; frame <= 64; ++frame) {
+    for (int frame = 0; frame <= 74; ++frame) {
         std::this_thread::sleep_until(start + frame * 50ms);
         const rclcpp::Time stamp(base_ns + int64_t(frame) * 50000000);
         const uint64_t us = stamp.nanoseconds() / 1000;
         VehicleStatus s;
         s.timestamp = us;
-        s.arming_state = frame < 20 || frame >= 51 ? s.ARMING_STATE_DISARMED : s.ARMING_STATE_ARMED;
+        s.arming_state = frame < 20 || frame >= 59 ? s.ARMING_STATE_DISARMED : s.ARMING_STATE_ARMED;
         status->publish(s);
         VehicleLandDetected l;
         l.timestamp = us;
@@ -69,7 +69,7 @@ int main(int argc, char** argv)
         land->publish(l);
         ActuatorArmed k;
         k.timestamp = us;
-        k.kill = (frame >= 20 && frame < 32) || (frame >= 47 && frame < 51);
+        k.kill = (frame >= 20 && frame < 32) || (frame >= 55 && frame < 59);
         actuators->publish(k);
         VehicleAttitude a;
         a.timestamp_sample = a.timestamp = us;
@@ -86,12 +86,13 @@ int main(int argc, char** argv)
         if ((frame >= 8 && frame <= 15) || (frame >= 20 && frame < 32) || (frame >= 43 && frame <= 46))
             position += .035;  // 7 cm per axis per 100 ms, 9.9 cm in 3D.
         scan.pose.pose.position.x = scan.pose.pose.position.y = position;
-        // Smooth IMU-only propagation on the ground cannot clear the flight fault.
-        output.submit(scan, frame < 42 || frame >= 57);
+        // After the fault, feed healthy corrections in flight and again after Kill and landing.
+        const bool prediction = (frame >= 42 && frame < 47) || (frame >= 59 && frame < 65);
+        output.submit(scan, !prediction);
         if (!wait_for([&] { return last.timestamp_sample == us; })) return 1;
         if ((frame < 46 && last.quality < 0)
-            || ((frame == 4 || frame == 40 || frame == 61) && last.quality != 1)
-            || (frame >= 46 && frame < 61 && last.quality != -1)
+            || ((frame == 4 || frame == 40) && last.quality != 1)
+            || (frame >= 46 && last.quality != -1)
             || (frame == 46 && !wait_for([&] { return last_high_end_ns == stamp.nanoseconds(); }))) {
             RCLCPP_ERROR(node->get_logger(), "unexpected quality %d at frame %d", int(last.quality), frame);
             return 1;

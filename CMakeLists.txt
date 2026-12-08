@@ -162,6 +162,10 @@ if(BUILD_TESTING)
   set_tests_properties(flight_residual_transport PROPERTIES TIMEOUT 20
     ENVIRONMENT "ROS_DOMAIN_ID=94;ROS_LOCALHOST_ONLY=1")
 
+  add_test(NAME flight_residual_prediction_100hz COMMAND flight_residual_transport prediction)
+  set_tests_properties(flight_residual_prediction_100hz PROPERTIES TIMEOUT 20
+    ENVIRONMENT "ROS_DOMAIN_ID=96;ROS_LOCALHOST_ONLY=1;ROS_HOME=${CMAKE_CURRENT_BINARY_DIR}/Testing/flight_residual_prediction")
+
   add_executable(flight_sync_transport test/flight_sync_transport.cpp)
   target_include_directories(flight_sync_transport PRIVATE include)
   target_link_libraries(flight_sync_transport flight_odometry_output)

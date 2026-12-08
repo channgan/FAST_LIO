@@ -4,13 +4,13 @@
          twist.angular.x = gyro->angular_velocity.x - state_point.bg.x();
          twist.angular.y = gyro->angular_velocity.y - state_point.bg.y();
          twist.angular.z = gyro->angular_velocity.z - state_point.bg.z();
--        if (flight_output) flight_output->submit(odomAftMapped);
+-        if (flight_output) flight_output->submit(odomAftMapped, effct_feat_num > 0);
 +        if (flight_output) {
 +            flight_output->prediction_anchor(pubOdomAftMapped, odomAftMapped, *gyro,
 +                state_point.ba, state_point.bg,
 +                V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]),
 +                p_imu->acceleration_scale_for_prediction());
-+            flight_output->submit(odomAftMapped);
++            flight_output->submit(odomAftMapped, effct_feat_num > 0);
 +        }
      } else {
          twist.angular.x = twist.angular.y = twist.angular.z = std::numeric_limits<double>::quiet_NaN();

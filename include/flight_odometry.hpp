@@ -29,7 +29,8 @@ public:
     FlightOdometry& operator=(const FlightOdometry&) = delete;
 
     // Submit one scan-end pose (laser-corrected or IMU-propagated) and its measured body twist.
-    void submit(const nav_msgs::msg::Odometry& corrected_scan);
+    // Every sample can expose inconsistency. Only laser-corrected windows can confirm health.
+    void submit(const nav_msgs::msg::Odometry& scan, bool lidar_corrected = false);
     bool prediction_enabled() const;
     void prediction_anchor(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr&,
                            const nav_msgs::msg::Odometry&, const sensor_msgs::msg::Imu&,

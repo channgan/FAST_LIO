@@ -99,6 +99,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 ament_export_dependencies(rosidl_default_runtime)
 
 add_library(flight_odometry_output STATIC src/flight_odometry.cpp)
+target_compile_features(flight_odometry_output PRIVATE cxx_std_17)
 target_include_directories(flight_odometry_output PRIVATE include ${aircraft_geometry_INCLUDE_DIRS})
 target_link_libraries(flight_odometry_output Eigen3::Eigen)
 ament_target_dependencies(flight_odometry_output rclcpp rcpputils nav_msgs geometry_msgs px4_msgs sensor_msgs)

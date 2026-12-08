@@ -1,6 +1,7 @@
 #include "flight_odometry.hpp"
 #include <odom_variance_bridge/position_consistency.hpp>
-#include <std_msgs/msg/header.hpp>
+#include <px4_msgs/msg/actuator_armed.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include "flight_odometry_geometry.hpp"
 
@@ -37,6 +38,8 @@ using Attitude = px4_msgs::msg::VehicleAttitude;
 using Residual = geometry_msgs::msg::Vector3Stamped;
 using Ev = px4_msgs::msg::VehicleOdometry;
 using Status = px4_msgs::msg::VehicleStatus;
+using Land = px4_msgs::msg::VehicleLandDetected;
+using Actuators = px4_msgs::msg::ActuatorArmed;
 using Clock = std::chrono::steady_clock;
 
 constexpr uint64_t pairing_us = 50000;
@@ -121,6 +124,35 @@ struct Reference {
     }
 };
 
+// PX4 republishes land and actuator state while unchanged (at least 1 Hz).
+// Record transitions even when several callbacks arrive between LIO scans.
+struct GateInput {
+    Reference source;
+    int value = -1;
+    uint64_t changed_us = 0;
+    Clock::time_point received{};
+
+    void update(size_t writers, const rclcpp::MessageInfo& info, uint64_t stamp,
+                int next, uint64_t& revision)
+    {
+        const auto now = Clock::now();
+        const auto previous = source.stamp;
+        if (!source.accept(writers, info, stamp)) return;
+        if (value != next || now - received > std::chrono::seconds(2) || stamp - previous > 2000000) {
+            changed_us = stamp;
+            ++revision;
+        }
+        value = next;
+        received = now;
+    }
+
+    bool fresh(uint64_t now) const
+    {
+        return source.stamp && !source.fault && Clock::now() - received <= std::chrono::seconds(2)
+            && difference(now, source.stamp) <= 2000000;
+    }
+};
+
 Attitude::ConstSharedPtr nearest_attitude(const std::deque<Attitude::ConstSharedPtr>& history, uint64_t sample)
 {
     const auto best = std::min_element(history.begin(), history.end(), [sample](const auto& a, const auto& b) {
@@ -153,9 +185,17 @@ public:
         status_sub_ = node.create_subscription<Status>(fmu + "out/vehicle_status_v1", px4_qos,
             [this](Status::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
                 std::lock_guard<std::mutex> guard(ref_mutex_);
-                if (!status_id_.accept(status_sub_->get_publisher_count(), info, m->timestamp)) return;
-                status_ = m;
-                status_received_ = Clock::now();
+                arming_.update(status_sub_->get_publisher_count(), info, m->timestamp, m->arming_state, gate_revision_);
+            }, options);
+        land_sub_ = node.create_subscription<Land>(fmu + "out/vehicle_land_detected", px4_qos,
+            [this](Land::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
+                std::lock_guard<std::mutex> guard(ref_mutex_);
+                landed_.update(land_sub_->get_publisher_count(), info, m->timestamp, m->landed, gate_revision_);
+            }, options);
+        actuator_sub_ = node.create_subscription<Actuators>(fmu + "out/actuator_armed", px4_qos,
+            [this](Actuators::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
+                std::lock_guard<std::mutex> guard(ref_mutex_);
+                kill_.update(actuator_sub_->get_publisher_count(), info, m->timestamp, m->kill, gate_revision_);
             }, options);
         attitude_sub_ = node.create_subscription<Attitude>(fmu + "out/vehicle_attitude", px4_qos,
             [this](Attitude::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
@@ -171,8 +211,7 @@ public:
         const std::string prefix = ns_.empty() ? "/" : "/" + ns_ + "/";
         residual_ = node.create_publisher<Residual>(prefix + "lio/residual_cm", px4_qos);
         residual_rms_ = node.create_publisher<Residual>(prefix + "lio/residual_rms_cm", px4_qos);
-        residual_request_ = node.create_publisher<std_msgs::msg::Header>(
-            prefix + "nmpc/planner/residual_land_request", 1);
+        residual_window_ = node.create_publisher<Residual>(prefix + "lio/residual_window_m", px4_qos);
         direct_publish_ = node.declare_parameter<bool>("flight_output.direct_publish", true);
         const auto path = node.declare_parameter<std::string>("diagnostics.send_csv", "");
         if (!path.empty()) {
@@ -194,10 +233,10 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
-    void submit(const Raw& m)
+    void submit(const Raw& m, bool lidar_corrected)
     {
         if (direct_publish_) {
-            process(m, steady_ns(), false);
+            process(m, lidar_corrected, steady_ns(), false);
             return;
         }
         std::unique_lock<std::mutex> guard(queue_mutex_);
@@ -207,7 +246,7 @@ public:
             ++overwrites_;
             count("px4.queue_overwrite");
         }
-        queue_.push_back(m);
+        queue_.push_back({m, lidar_corrected});
         const auto enqueued = steady_ns();
         guard.unlock();
         wake_.notify_one();
@@ -218,32 +257,33 @@ private:
     void run()
     {
         for (;;) {
-            Raw msg;
+            QueuedScan scan;
             int64_t dequeued;
             size_t dropped;
             {
                 std::unique_lock<std::mutex> guard(queue_mutex_);
                 wake_.wait(guard, [this] { return stopping_ || !queue_.empty(); });
                 if (stopping_) return;
-                msg = std::move(queue_.front());
+                scan = std::move(queue_.front());
                 queue_.pop_front();
                 dequeued = steady_ns();
                 dropped = overwrites_;
             }
             if (dropped != reported_overwrites_) {
+                monitor_.interrupt();
                 reported_overwrites_ = dropped;
                 RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
                     "Flight odometry send queue full; discarded %zu older states in this session", dropped);
             }
-            process(msg, dequeued, true);
+            process(scan.msg, scan.lidar_corrected, dequeued, true);
         }
     }
 
-    void process(const Raw& msg, int64_t started, bool queued)
+    void process(const Raw& msg, bool lidar_corrected, int64_t started, bool queued)
     {
         try {
             int64_t published = 0, returned = 0;
-            send(msg, published, returned);
+            send(msg, lidar_corrected, published, returned);
             const auto stamp = rclcpp::Time(msg.header.stamp).nanoseconds();
             if (timing_) timing_(stamp, 0, queued ? started : 0, published);
             if (send_log_.is_open() && returned)
@@ -256,51 +296,63 @@ private:
 
     void count(const char* reason) { if (counts_) counts_(reason); }
 
-    void send(const Raw& m, int64_t& published, int64_t& returned)
+    void send(const Raw& m, bool lidar_corrected, int64_t& published, int64_t& returned)
     {
-        if (m.header.stamp.sec < 0 || m.header.stamp.nanosec >= 1000000000) return count("px4.invalid_stamp");
-        if (ev_fault_) return count("px4.fault_latched");
+        const auto skip = [this](const char* reason) { monitor_.interrupt(); count(reason); };
+        if (m.header.stamp.sec < 0 || m.header.stamp.nanosec >= 1000000000) return skip("px4.invalid_stamp");
+        if (ev_fault_) return skip("px4.fault_latched");
         const uint64_t sample = static_cast<uint64_t>(rclcpp::Time(m.header.stamp).nanoseconds()) / 1000;
-        if (!sample || sample <= last_sample_) return count("px4.nonincreasing_or_zero_stamp");
+        if (!sample || sample <= last_sample_) return skip("px4.nonincreasing_or_zero_stamp");
         const int64_t now = node_.now().nanoseconds() / 1000;
-        if (now <= 0 || sample > static_cast<uint64_t>(now)) return count("px4.future_stamp");
-        if (!ev_->get_subscription_count()) return count("px4.no_subscriber");
+        if (now <= 0 || sample > static_cast<uint64_t>(now)) return skip("px4.future_stamp");
+        if (!ev_->get_subscription_count()) return skip("px4.no_subscriber");
         last_sample_ = sample;
         if (Clock::now() >= next_graph_check_) {
             if (node_.count_publishers(ev_->get_topic_name()) > 1) {
                 ev_fault_ = true;
                 RCLCPP_ERROR(node_.get_logger(), "Multiple PX4 visual odometry publishers; EV output stopped");
-                return count("px4.duplicate_publisher");
+                return skip("px4.duplicate_publisher");
             }
             next_graph_check_ = Clock::now() + std::chrono::milliseconds(100);
         }
         Attitude::ConstSharedPtr attitude;
+        bool can_check = false, airborne_armed = false;
         {
             std::lock_guard<std::mutex> guard(ref_mutex_);
-            if (status_id_.fault || attitude_id_.fault) {
+            if (arming_.source.fault || attitude_id_.fault) {
                 ev_fault_ = true;
                 RCLCPP_ERROR(node_.get_logger(), "PX4 reference source or timestamp changed; restart EV on the ground");
-                return count("px4.reference_fault");
+                return skip("px4.reference_fault");
             }
-            if (!status_ || Clock::now() - status_received_ > std::chrono::seconds(2) ||
-                difference(now, status_->timestamp) > 2000000) return count("px4.status_missing_or_stale");
+            const bool status_fresh = arming_.fresh(now);
+            if (!status_fresh && (!ev_locked_ || !monitor_.failed())) return skip("px4.status_missing_or_stale");
+            if (gate_revision_ != used_gate_revision_) {
+                monitor_.interrupt();
+                used_gate_revision_ = gate_revision_;
+            }
+            can_check = status_fresh && landed_.fresh(now) && kill_.fresh(now)
+                && (arming_.value == Status::ARMING_STATE_ARMED || arming_.value == Status::ARMING_STATE_DISARMED)
+                && !kill_.value
+                && sample >= std::max({arming_.changed_us, landed_.changed_us, kill_.changed_us})
+                && difference(now, sample) <= 2000000;
+            airborne_armed = arming_.value == Status::ARMING_STATE_ARMED && !landed_.value;
             if (!ev_locked_) {
-                if (status_->arming_state != Status::ARMING_STATE_DISARMED) return count("px4.init_armed");
+                if (arming_.value != Status::ARMING_STATE_DISARMED) return skip("px4.init_armed");
                 attitude = nearest_attitude(attitudes_, sample);
             }
         }
         BodyState body;
-        if (!body_state(m, imu_from_fc_, body)) return count("px4.invalid_body_state");
+        if (!body_state(m, imu_from_fc_, body)) return skip("px4.invalid_body_state");
         if (!ev_locked_) {
-            if (!attitude) return count("px4.init_attitude_missing");
-            if (body.angular_fc.norm() > .12) return count("px4.init_rotating");
+            if (!attitude) return skip("px4.init_attitude_missing");
+            if (body.angular_fc.norm() > .12) return skip("px4.init_rotating");
             local_from_world_ = flight::initial_local_frd(body, px4_q(attitude->q));
             try {
                 reset_counter_ = next_reset_counter(ns_, node_.get_node_base_interface()->get_context()->get_domain_id());
             } catch (const std::exception& e) {
                 ev_fault_ = true;
                 RCLCPP_ERROR(node_.get_logger(), "Cannot initialize EV origin: %s", e.what());
-                return count("px4.origin_init_failed");
+                return skip("px4.origin_init_failed");
             }
             ev_locked_ = true;
             RCLCPP_INFO(node_.get_logger(), "Direct FC-IMU external odometry on %s (reset counter %u)",
@@ -310,7 +362,7 @@ private:
         const Quaternion q(local_from_flu.linear() * flight::flu_frd());
         Ev out;
         const int64_t sent = node_.now().nanoseconds() / 1000;
-        if (sent <= 0 || sample > static_cast<uint64_t>(sent)) return count("px4.future_stamp");
+        if (sent <= 0 || sample > static_cast<uint64_t>(sent)) return skip("px4.future_stamp");
         out.timestamp = static_cast<uint64_t>(sent);
         out.timestamp_sample = sample;
         out.pose_frame = Ev::POSE_FRAME_FRD;
@@ -322,11 +374,36 @@ private:
         out.position_variance.fill(std::numeric_limits<float>::quiet_NaN());
         out.orientation_variance = out.velocity_variance = out.position_variance;
         out.reset_counter = reset_counter_;
+        const Vector world_velocity = local_from_flu.linear() * body.linear_fc;
+        if (can_check && lidar_corrected) {
+            const auto result = monitor_.update_world(rclcpp::Time(m.header.stamp).nanoseconds(), reset_counter_,
+                                                       local_from_flu.translation(), world_velocity, airborne_armed);
+            if (residual_window_->get_subscription_count()) {
+                const auto& transition = monitor_.transition_window();
+                if (transition && (!result.completed_window || transition->end_ns != result.completed_window->end_ns))
+                    publish_window(*transition);
+                if (result.completed_window) publish_window(*result.completed_window);
+            }
+        } else {
+            monitor_.interrupt();
+        }
+        out.quality = monitor_.quality();
         published = steady_ns();
         ev_->publish(out);
         returned = steady_ns();
         count("px4.published");
-        check_residual(m, local_from_flu.translation(), local_from_flu.linear() * body.linear_fc);
+        check_residual(m, local_from_flu.translation(), world_velocity);
+    }
+
+    void publish_window(const lio_output::FlightResidualMonitor::Measurement& window)
+    {
+        Residual msg;
+        msg.header.stamp = rclcpp::Time(window.end_ns);
+        msg.header.frame_id = "local_frd";
+        msg.vector.x = window.residual_m.x();
+        msg.vector.y = window.residual_m.y();
+        msg.vector.z = window.residual_m.z();
+        residual_window_->publish(msg);
     }
 
     void check_residual(const Raw& scan, const Vector& position, const Vector& velocity)
@@ -345,11 +422,6 @@ private:
                 const auto result = consistency_.update_world(next_boundary_, reset_counter_,
                     previous_position_ + f * (position - previous_position_),
                     previous_velocity_ + f * (velocity - previous_velocity_));
-                if (result.exceeds_residual_limit()) {
-                    auto request = scan.header;
-                    request.stamp = rclcpp::Time(next_boundary_);
-                    residual_request_->publish(request);
-                }
                 const auto publish = [&](const auto& publisher, const auto& value) {
                     if (!value || !publisher->get_subscription_count()) return;
                     Residual msg;
@@ -372,11 +444,11 @@ private:
         previous_velocity_ = velocity;
     }
 
-    rclcpp::Publisher<Residual>::SharedPtr residual_, residual_rms_;
+    rclcpp::Publisher<Residual>::SharedPtr residual_, residual_rms_, residual_window_;
+    lio_output::FlightResidualMonitor monitor_;
     lio_output::PositionConsistency consistency_;
     int64_t previous_stamp_{0}, next_boundary_{0};
     Vector previous_position_{Vector::Zero()}, previous_velocity_{Vector::Zero()};
-    rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr residual_request_;
     rclcpp::Node& node_;
     size_t depth_;
     std::string ns_;
@@ -384,18 +456,22 @@ private:
     bool ev_locked_ = false, ev_fault_ = false;
     uint8_t reset_counter_ = 0;
     uint64_t last_sample_ = 0;
-    Clock::time_point next_graph_check_{}, status_received_{};
+    Clock::time_point next_graph_check_{};
     rclcpp::Publisher<Ev>::SharedPtr ev_;
     rclcpp::CallbackGroup::SharedPtr group_;
     rclcpp::Subscription<Attitude>::SharedPtr attitude_sub_;
     rclcpp::Subscription<Status>::SharedPtr status_sub_;
     std::mutex ref_mutex_;
-    Reference status_id_, attitude_id_;
-    Status::ConstSharedPtr status_;
+    rclcpp::Subscription<Land>::SharedPtr land_sub_;
+    rclcpp::Subscription<Actuators>::SharedPtr actuator_sub_;
+    Reference attitude_id_;
+    GateInput arming_, landed_, kill_;
+    uint64_t gate_revision_ = 0, used_gate_revision_ = 0;
     std::deque<Attitude::ConstSharedPtr> attitudes_;
     std::mutex queue_mutex_;
     std::condition_variable wake_;
-    std::deque<Raw> queue_;
+    struct QueuedScan { Raw msg; bool lidar_corrected; };
+    std::deque<QueuedScan> queue_;
     TimingSink timing_;
     CountSink counts_;
     bool direct_publish_ = false;
@@ -407,5 +483,8 @@ private:
 
 FlightOdometry::FlightOdometry(rclcpp::Node& node, TimingSink timing, CountSink counts) : impl_(new Impl(node, std::move(timing), std::move(counts))) {}
 FlightOdometry::~FlightOdometry() = default;
-void FlightOdometry::submit(const nav_msgs::msg::Odometry& msg) { impl_->submit(msg); }
+void FlightOdometry::submit(const nav_msgs::msg::Odometry& msg, bool lidar_corrected)
+{
+    impl_->submit(msg, lidar_corrected);
+}
 } // namespace fast_lio

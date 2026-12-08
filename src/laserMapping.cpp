@@ -739,7 +739,7 @@ void set_posestamp(T & out)
 
 void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr& pubOdomAftMapped,
                       std::unique_ptr<tf2_ros::TransformBroadcaster>& tf_br,
-                      fast_lio::FlightOdometry* external_observation)
+                      fast_lio::FlightOdometry* external_observation, bool lidar_corrected)
 {
     nav_msgs::msg::Odometry odomAftMapped;
     odomAftMapped.header.frame_id = "camera_init";
@@ -764,7 +764,7 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
         twist.angular.x = gyro.x - state_point.bg.x();
         twist.angular.y = gyro.y - state_point.bg.y();
         twist.angular.z = gyro.z - state_point.bg.z();
-        if (external_observation) external_observation->submit(odomAftMapped);
+        if (external_observation) external_observation->submit(odomAftMapped, lidar_corrected);
     }
     if (!external_observation) count_output("px4.disabled");
     else if (!imu || rclcpp::Time(imu->header.stamp) != Measures.lidar_end_stamp)
@@ -1466,7 +1466,7 @@ private:
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
-            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, flight_output_.get());
+            publish_odometry(pubOdomAftMapped_, tf_broadcaster_, flight_output_.get(), corrected);
 
             update_plane_display.publish(Measures.lidar_end_stamp, corrected ? effct_feat_num : 0, *laserCloudOri, *corr_normvect);
 

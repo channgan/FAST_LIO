@@ -1,5 +1,6 @@
 #include "flight_odometry.hpp"
 #include "imu_prediction.hpp"
+#include "fc_imu_coverage.hpp"
 #include <odom_variance_bridge/position_consistency.hpp>
 #include <px4_msgs/msg/actuator_armed.hpp>
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
@@ -168,7 +169,7 @@ Attitude::ConstSharedPtr nearest_attitude(const std::deque<Attitude::ConstShared
 class FlightOdometry::Impl {
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
-    Impl(rclcpp::Node& node, TimingSink timing, CountSink counts) : node_(node), timing_(std::move(timing)), counts_(std::move(counts))
+    Impl(rclcpp::Node& node, TimingSink timing, CountSink counts, const FcImuCoverage* fc_imu) : node_(node), fc_imu_(fc_imu), timing_(std::move(timing)), counts_(std::move(counts))
     {
         const auto depth = node.declare_parameter<int>("flight_output.queue_depth", 32);
         if (depth < 1 || depth > 4096) throw std::invalid_argument("flight_output.queue_depth must be 1..4096");
@@ -351,6 +352,7 @@ public:
         twist.angular.x = p.angular_body.x(); twist.angular.y = p.angular_body.y(); twist.angular.z = p.angular_body.z();
         msg.pose.covariance.fill(std::numeric_limits<double>::quiet_NaN());
         msg.twist.covariance.fill(std::numeric_limits<double>::quiet_NaN());
+        if (fc_imu_ && fc_imu_->faulted()) return;
         if (local_pub) {
             local_pub->publish(msg);
             count("lio.published");
@@ -446,6 +448,7 @@ private:
     {
         const auto skip = [this](const char* reason) { interrupt_scan(); count(reason); };
         if (m.header.stamp.sec < 0 || m.header.stamp.nanosec >= 1000000000) return skip("px4.invalid_stamp");
+        if (fc_imu_ && fc_imu_->faulted()) return skip("px4.fc_imu_gap");
         if (ev_fault_) return skip("px4.fault_latched");
         const uint64_t sample = static_cast<uint64_t>(rclcpp::Time(m.header.stamp).nanoseconds()) / 1000;
         if (!sample || sample <= last_sample_) return skip("px4.nonincreasing_or_zero_stamp");
@@ -627,6 +630,7 @@ private:
     int64_t previous_stamp_{0}, next_boundary_{0};
     Vector previous_position_{Vector::Zero()}, previous_velocity_{Vector::Zero()};
     rclcpp::Node& node_;
+    const FcImuCoverage* fc_imu_;
     size_t depth_;
     std::string ns_;
     Transform imu_from_fc_, local_from_world_;
@@ -670,7 +674,8 @@ private:
     std::thread pred_worker_;
 };
 
-FlightOdometry::FlightOdometry(rclcpp::Node& node, TimingSink timing, CountSink counts) : impl_(new Impl(node, std::move(timing), std::move(counts))) {}
+FlightOdometry::FlightOdometry(rclcpp::Node& node, TimingSink timing, CountSink counts, const FcImuCoverage* fc_imu)
+    : impl_(new Impl(node, std::move(timing), std::move(counts), fc_imu)) {}
 FlightOdometry::~FlightOdometry() = default;
 void FlightOdometry::submit(const nav_msgs::msg::Odometry& msg, bool lidar_corrected)
 {

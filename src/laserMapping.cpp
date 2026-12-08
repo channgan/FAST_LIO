@@ -47,6 +47,7 @@
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
 #include "flight_odometry.hpp"
+#include "fc_imu_coverage.hpp"
 #include "pose_covariance.hpp"
 #include "update_plane_display.hpp"
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
@@ -100,6 +101,7 @@ string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
 
 double res_mean_last = 0.05, total_residual = 0.0;
+fast_lio::FcImuCoverage fc_imu;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
 double gyr_cov = 0.1, acc_cov = 0.1, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
 double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
@@ -376,6 +378,10 @@ void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg)
 {
     const auto entered = fast_lio::steady_ns();
     mtx_buffer.lock();
+    if (!fc_imu.accept_scan(rclcpp::Time(msg->header.stamp).nanoseconds(), lidar_buffer.size())) {
+        mtx_buffer.unlock();
+        return;
+    }
     scan_count ++;
     double cur_time = get_time_sec(msg->header.stamp);
     double preprocess_start_time = omp_get_wtime();
@@ -409,6 +415,10 @@ void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::UniquePtr msg)
 {
     const auto entered = fast_lio::steady_ns();
     mtx_buffer.lock();
+    if (!fc_imu.accept_scan(rclcpp::Time(msg->header.stamp).nanoseconds(), lidar_buffer.size())) {
+        mtx_buffer.unlock();
+        return;
+    }
     double cur_time = get_time_sec(msg->header.stamp);
     double preprocess_start_time = omp_get_wtime();
     scan_count ++;
@@ -463,7 +473,13 @@ void buffer_imu(sensor_msgs::msg::Imu::UniquePtr input)
 
     double timestamp = get_time_sec(msg->header.stamp);
 
-    if (timestamp < last_timestamp_imu)
+    if (!fc_imu.accept_imu(rclcpp::Time(msg->header.stamp).nanoseconds(), imu_buffer,
+        [] { lidar_buffer.clear(); }, [](int64_t step_ns) {
+            RCLCPP_ERROR(rclcpp::get_logger("laser_mapping"), "FC IMU sample step %.1f ms exceeds 100 ms; LIO output stopped. Restart on the ground after disarming.", step_ns * 1e-6);
+        })) {
+        return;
+    }
+    if (!fc_imu.enabled && timestamp < last_timestamp_imu)
     {
         std::cerr << "lidar loop back, clear buffer" << std::endl;
         imu_buffer.clear();
@@ -472,6 +488,9 @@ void buffer_imu(sensor_msgs::msg::Imu::UniquePtr input)
     last_timestamp_imu = timestamp;
 
     imu_buffer.push_back(msg);
+    fc_imu.trim_startup(imu_buffer, lidar_buffer.empty(), [](const auto& imu) {
+        return rclcpp::Time(imu->header.stamp).nanoseconds();
+    });
     sig_buffer.notify_all();
 }
 
@@ -493,6 +512,8 @@ bool sync_packages(MeasureGroup &meas)
     meas.lidar_end_stamp = scan.end;
     meas.lidar_beg_time = scan.begin.seconds();
     lidar_buffer.pop_front();
+    if (fc_imu.enabled && meas.imu.empty()) return false;
+    fc_imu.frame_consumed();
     return true;
 }
 
@@ -1126,6 +1147,7 @@ public:
         this->declare_parameter<string>("map_file_path", "");
         this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
         this->declare_parameter<string>("common.imu_topic", "/livox/imu");
+        fc_imu.enabled = this->declare_parameter<bool>("common.fc_imu_input", false);
         this->declare_parameter<bool>("common.time_sync_en", false);
         this->declare_parameter<double>("common.time_offset_lidar_to_imu", 0.0);
         this->declare_parameter<double>("filter_size_corner", 0.5);
@@ -1299,7 +1321,7 @@ public:
                     if (enqueued) record_timing(end, FrameTiming::ENQUEUED, enqueued);
                     if (dequeued) record_timing(end, FrameTiming::DEQUEUED, dequeued);
                     if (published) record_timing(end, FrameTiming::PUBLISHED, published);
-                }, count_output);
+                }, count_output, &fc_imu);
         imu_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         rclcpp::SubscriptionOptions imu_options;
         imu_options.callback_group = imu_group_;

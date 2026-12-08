@@ -129,7 +129,7 @@ ament_target_dependencies(fastlio_mapping ${dependencies})
 
 set(hku_dir "${CMAKE_CURRENT_BINARY_DIR}/hku")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  hku/prepare.sh hku/output.patch hku/covariance-fix.patch hku/preprocess-fixes.patch hku/prediction.patch)
+  hku/prepare.sh hku/output.patch hku/covariance-fix.patch hku/preprocess-fixes.patch hku/prediction.patch hku/fc-imu-coverage.patch)
 execute_process(COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/hku/prepare.sh" "${hku_dir}"
                 RESULT_VARIABLE hku_result)
 if(NOT hku_result EQUAL 0)
@@ -149,6 +149,10 @@ ament_target_dependencies(fastlio_hku ${dependencies})
 
 if(BUILD_TESTING)
   enable_testing()
+  add_executable(fc_imu_coverage_test test/fc_imu_coverage_test.cpp)
+  target_include_directories(fc_imu_coverage_test PRIVATE include)
+  target_compile_options(fc_imu_coverage_test PRIVATE -UNDEBUG)
+  add_test(NAME fc_imu_scan_coverage COMMAND fc_imu_coverage_test)
   add_executable(imu_prediction_test test/imu_prediction_test.cpp)
   target_include_directories(imu_prediction_test PRIVATE include)
   target_link_libraries(imu_prediction_test Eigen3::Eigen)

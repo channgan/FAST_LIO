@@ -8,6 +8,6 @@ mkdir -p "$dest"
 git -C "$source_dir" archive "$commit" include src config/mid360.yaml | tar -x -C "$dest"
 tree=$(git -C "$source_dir" rev-parse "$commit:include/ikd-Tree")
 git -C "$source_dir/include/ikd-Tree" archive "$tree" | tar -x -C "$dest/include/ikd-Tree"
-for patch_file in output.patch covariance-fix.patch preprocess-fixes.patch prediction.patch; do
+for patch_file in output.patch covariance-fix.patch preprocess-fixes.patch prediction.patch fc-imu-coverage.patch; do
     patch --quiet --batch -d "$dest" -p1 < "$source_dir/hku/$patch_file"
 done

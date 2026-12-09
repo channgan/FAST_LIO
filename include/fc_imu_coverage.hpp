@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -10,24 +9,21 @@ namespace fast_lio {
 // and LiDAR callbacks. The estimator carries its last IMU between scan updates.
 class FcImuCoverage {
 public:
-    static constexpr int64_t max_gap_ns = 100000000; // one MID360 scan
+    static constexpr int64_t scan_period_ns = 100000000; // one MID360 scan
     bool enabled = false;
 
-    template<class Imus, class ClearScans, class Fault>
-    bool accept_imu(int64_t ns, Imus& imus, ClearScans clear_scans, Fault fault) {
+    template<class Imus, class ClearScans>
+    bool accept_imu(int64_t ns, Imus& imus, ClearScans clear_scans) {
         if (!enabled) return true;
-        if (faulted_ || ns <= 0) return false;
+        if (ns <= 0) return false;
         const auto step = ns - latest_;
-        if (step <= 0 && step >= -max_gap_ns) return false;
-        if (latest_ && (step > max_gap_ns || step < -max_gap_ns)) {
+        // A cold-start clock change invalidates scans waiting for their first IMU segment.
+        if (!started_ && latest_ && (step > scan_period_ns || step < -scan_period_ns)) {
             clear_scans();
             imus.clear();
-            if (started_) {
-                faulted_ = true;
-                fault(step);
-                return false;
-            }
             first_ = ns;
+        } else if (step <= 0) {
+            return false;
         }
         if (!first_) first_ = ns;
         latest_ = ns;
@@ -45,17 +41,15 @@ public:
 
     bool accept_scan(int64_t begin_ns, std::size_t queued) const {
         if (!enabled) return true;
-        return !faulted_ && first_ && begin_ns >= first_ &&
-               begin_ns - latest_ <= max_gap_ns && queued < 3;
+        return first_ && begin_ns >= first_ &&
+               begin_ns - latest_ <= scan_period_ns && queued < 3;
     }
 
-    bool faulted() const { return faulted_; }
     void frame_consumed() { if (enabled) started_ = true; }
 
 private:
     int64_t first_ = 0, latest_ = 0;
     bool started_ = false;
-    std::atomic<bool> faulted_{false};
 };
 
 } // namespace fast_lio

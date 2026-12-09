@@ -18,14 +18,12 @@ inline int64_t steady_ns()
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-class FcImuCoverage;
 class FlightOdometry
 {
 public:
     using TimingSink = std::function<void(int64_t scan_end, int64_t enqueued, int64_t dequeued, int64_t published)>;
     using CountSink = std::function<void(const char*)>;
-    explicit FlightOdometry(rclcpp::Node& node, TimingSink timing = {}, CountSink counts = {},
-                           const FcImuCoverage* fc_imu = nullptr);
+    explicit FlightOdometry(rclcpp::Node& node, TimingSink timing = {}, CountSink counts = {});
     ~FlightOdometry();
     FlightOdometry(const FlightOdometry&) = delete;
     FlightOdometry& operator=(const FlightOdometry&) = delete;

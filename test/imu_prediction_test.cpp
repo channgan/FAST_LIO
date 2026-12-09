@@ -63,6 +63,22 @@ int main() {
     assert(delayed.predict(now, out));
     assert(out.state.ns == zero + 80000000);
     assert(!delayed.predict(now, out));
+
+    // A scan correction can arrive 417 ms late while its complete IMU history is available.
+    P late_scan;
+    for (int ms = 5; ms <= 415; ms += 5) {
+        assert(late_scan.push(input(zero + ms * 1000000)));
+    }
+    assert(late_scan.anchor(init, input(zero)));
+    const auto arrival = zero + 417000000;
+    for (const int ms : {390, 400, 410}) {
+        assert(late_scan.predict(arrival, out));
+        assert(out.state.ns == zero + ms * 1000000);
+        const double dt = ms * .001;
+        assert(std::abs(out.state.position.x() - .5 * dt * dt) < 1e-10);
+    }
+    assert(!late_scan.predict(arrival, out));
+
     P rot;
     init.ns = zero;
     init.position.setZero(); init.accel_bias.setZero(); init.gyro_bias = V(0,0,.1);

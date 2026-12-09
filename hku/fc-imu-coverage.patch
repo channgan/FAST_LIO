@@ -52,7 +52,7 @@
      if (abs(timediff_lidar_wrt_imu) > 0.1 && time_sync_en)
      {
          msg->header.stamp = \
-@@ -396,7 +411,19 @@
+@@ -396,7 +411,17 @@
  
      mtx_buffer.lock();
  
@@ -63,8 +63,6 @@
 +            time_buffer.clear();
 +            callback_times.clear();
 +            lidar_pushed = false;
-+        }, [](int64_t step_ns) {
-+            RCLCPP_ERROR(rclcpp::get_logger("laser_mapping"), "FC IMU sample step %.1f ms exceeds 100 ms; LIO output stopped. Restart on the ground after disarming.", step_ns * 1e-6);
 +        })) {
 +        mtx_buffer.unlock();
 +        return;
@@ -73,7 +71,7 @@
      {
          std::cerr << "lidar loop back, clear buffer" << std::endl;
          imu_buffer.clear();
-@@ -405,6 +432,9 @@
+@@ -405,6 +430,9 @@
      last_timestamp_imu = timestamp;
  
      imu_buffer.push_back(msg);
@@ -83,7 +81,7 @@
      mtx_buffer.unlock();
      sig_buffer.notify_all();
  }
-@@ -464,6 +494,8 @@
+@@ -464,6 +492,8 @@
      lidar_buffer.pop_front();
      time_buffer.pop_front();
      lidar_pushed = false;
@@ -92,7 +90,7 @@
      return true;
  }
  
-@@ -890,6 +922,7 @@
+@@ -890,6 +920,7 @@
          this->declare_parameter<string>("map_file_path", "");
          this->declare_parameter<string>("common.lid_topic", "/livox/lidar");
          this->declare_parameter<string>("common.imu_topic", "/livox/imu");
@@ -100,7 +98,7 @@
          this->declare_parameter<bool>("common.time_sync_en", false);
          this->declare_parameter<double>("common.time_offset_lidar_to_imu", 0.0);
          this->declare_parameter<double>("filter_size_corner", 0.5);
-@@ -1010,7 +1043,7 @@
+@@ -1010,7 +1041,7 @@
          {
              sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
          }
@@ -109,12 +107,3 @@
          pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
          timing_pub = create_publisher<FrameTiming>("lio/frame_timing", 200);
          if (declare_parameter<bool>("flight_output.enabled", false))
-@@ -1019,7 +1052,7 @@
-                     if (enqueued) record_timing(end, FrameTiming::ENQUEUED, enqueued);
-                     if (dequeued) record_timing(end, FrameTiming::DEQUEUED, dequeued);
-                     if (published) record_timing(end, FrameTiming::PUBLISHED, published);
--                });
-+                }, fast_lio::FlightOdometry::CountSink{}, &fc_imu);
-         body_xyz_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body_xyz", 3);
-         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
-         update_plane_display.init(*this);

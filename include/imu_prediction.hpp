@@ -55,7 +55,7 @@ public:
     bool predict(int64_t now, Output& out) {
         if (!anchor_.ns || history_.empty()) return false;
         const auto latest = history_.back().ns;
-        if (now < latest || now - latest > freshness_ns || now - anchor_.ns > 250000000) return false;
+        if (now < latest || now - latest > freshness_ns) return false;
         const auto after_anchor_or_output = (std::max(anchor_.ns, last_output_) / period_ns + 1) * period_ns;
         const auto first_fresh = ((now - freshness_ns + period_ns - 1) / period_ns) * period_ns;
         const auto target = std::max(after_anchor_or_output, first_fresh);

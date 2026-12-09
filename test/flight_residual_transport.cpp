@@ -67,7 +67,7 @@ int main(int argc, char** argv)
         const int64_t base = node->now().nanoseconds() / 10000000 * 10000000;
         const auto start = std::chrono::steady_clock::now();
         double anchor_x = 0.;
-        for (int tick = 0; tick < 250; ++tick) {
+        for (int tick = 0; tick < 360; ++tick) {
             std::this_thread::sleep_until(start + tick * 10ms);
             const rclcpp::Time stamp(base + int64_t(tick) * 10000000);
             sensor_msgs::msg::Imu imu;
@@ -76,7 +76,7 @@ int main(int argc, char** argv)
             if (tick % 10 == 0) {
                 VehicleStatus s;
                 s.timestamp = stamp.nanoseconds() / 1000;
-                s.arming_state = tick < 60 || tick >= 180 ? s.ARMING_STATE_DISARMED : s.ARMING_STATE_ARMED;
+                s.arming_state = tick < 60 || tick >= 290 ? s.ARMING_STATE_DISARMED : s.ARMING_STATE_ARMED;
                 status->publish(s);
                 VehicleLandDetected l;
                 l.timestamp = s.timestamp;
@@ -84,7 +84,7 @@ int main(int argc, char** argv)
                 land->publish(l);
                 ActuatorArmed k;
                 k.timestamp = s.timestamp;
-                k.kill = tick >= 170 && tick < 180;
+                k.kill = tick >= 280 && tick < 290;
                 actuators->publish(k);
                 VehicleAttitude a;
                 a.timestamp_sample = a.timestamp = s.timestamp;
@@ -92,32 +92,42 @@ int main(int argc, char** argv)
                 attitude->publish(a);
                 std::this_thread::sleep_for(3ms);
                 executor.spin_some();
+            }
+            // References and IMU stay current while scan corrections fall behind.
+            // Resume 10 Hz corrections with the 417 ms latency observed in flight.
+            if (tick % 10 == 0 && (tick < 80 || tick >= 120)) {
+                const auto scan_stamp = tick >= 120 && tick < 200 ? stamp - rclcpp::Duration(0, 417000000) : stamp;
                 nav_msgs::msg::Odometry scan;
-                scan.header.stamp = stamp;
+                scan.header.stamp = scan_stamp;
                 scan.header.frame_id = "camera_init";
                 scan.child_frame_id = "body";
                 scan.pose.pose.orientation.w = 1.;
                 output.submit(scan, true);
-                if (tick >= 90 && tick <= 140) anchor_x += .20;
+                if (tick >= 200 && tick <= 250) anchor_x += .20;
                 scan.pose.pose.position.x = anchor_x;
-                output.prediction_anchor(local, scan, imu, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
+                auto anchor_imu = imu;
+                anchor_imu.header.stamp = scan_stamp;
+                output.prediction_anchor(local, scan, anchor_imu, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(),
                                          Eigen::Vector3d(0., 0., -9.81), 9.81);
             }
             imu_pub->publish(imu);
             executor.spin_some();
         }
         bool healthy = false, latched = false;
-        size_t after_landing = 0;
+        size_t after_landing = 0, during_delayed_scans = 0;
         for (const auto& m : received) {
             const auto tick = (static_cast<int64_t>(m.timestamp_sample) * 1000 - base) / 10000000;
-            if (m.quality == 1 && tick < 90) healthy = true;
-            if ((latched && m.quality != -1) || (tick < 90 && m.quality < 0)) return 1;
+            if (m.quality == 1 && tick < 200) healthy = true;
+            if ((latched && m.quality != -1) || (tick < 200 && m.quality < 0)) return 1;
             if (m.quality == -1) latched = true;
-            if (tick >= 180 && m.quality == -1) ++after_landing;
+            if (tick >= 290 && m.quality == -1) ++after_landing;
+            if (tick >= 145 && tick < 190 && m.quality == 1) ++during_delayed_scans;
         }
         RCLCPP_INFO(node->get_logger(), "100 Hz samples %zu, healthy %d, latched %d, failed after landing %zu",
                     received.size(), healthy, latched, after_landing);
-        return healthy && latched && last_high_end_ns && after_landing >= 40 ? 0 : 1;
+        RCLCPP_INFO(node->get_logger(), "Healthy EV samples during 450 ms of delayed scans: %zu / 45",
+                    during_delayed_scans);
+        return healthy && latched && last_high_end_ns && after_landing >= 40 && during_delayed_scans >= 40 ? 0 : 1;
     }
 
     const auto base_ns = node->now().nanoseconds() - 1000000;

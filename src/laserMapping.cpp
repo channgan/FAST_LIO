@@ -474,9 +474,7 @@ void buffer_imu(sensor_msgs::msg::Imu::UniquePtr input)
     double timestamp = get_time_sec(msg->header.stamp);
 
     if (!fc_imu.accept_imu(rclcpp::Time(msg->header.stamp).nanoseconds(), imu_buffer,
-        [] { lidar_buffer.clear(); }, [](int64_t step_ns) {
-            RCLCPP_ERROR(rclcpp::get_logger("laser_mapping"), "FC IMU sample step %.1f ms exceeds 100 ms; LIO output stopped. Restart on the ground after disarming.", step_ns * 1e-6);
-        })) {
+        [] { lidar_buffer.clear(); })) {
         return;
     }
     if (!fc_imu.enabled && timestamp < last_timestamp_imu)
@@ -1321,7 +1319,7 @@ public:
                     if (enqueued) record_timing(end, FrameTiming::ENQUEUED, enqueued);
                     if (dequeued) record_timing(end, FrameTiming::DEQUEUED, dequeued);
                     if (published) record_timing(end, FrameTiming::PUBLISHED, published);
-                }, count_output, &fc_imu);
+                }, count_output);
         imu_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
         rclcpp::SubscriptionOptions imu_options;
         imu_options.callback_group = imu_group_;

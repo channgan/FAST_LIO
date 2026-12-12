@@ -1,3 +1,37 @@
+# FAST-LIO for ROS 2 · local plane maps and HKU comparison
+
+This fork of [hku-mars/FAST_LIO](https://github.com/hku-mars/FAST_LIO) builds two executables in the `fast_lio` package. Both use the [odometry output library](src/flight_odometry.cpp). The upstream notes below describe the original project and include commands that clone a different repository.
+
+| Executable | Implementation |
+| --- | --- |
+| `fastlio_mapping` | The [mapping launch file](launch/mapping.launch.py) runs this target. The [MID-360 configuration](config/mid360.yaml) enables adaptive sampling and sets `mapping.association` to `planes` for the [local plane map](src/plane_map.cpp). The same executable also accepts `knn`. |
+| `fastlio_hku` | [prepare.sh](hku/prepare.sh) extracts [revision cc3c9e8](https://github.com/channgan/FAST_LIO/tree/cc3c9e8b1469b33b8072764d6db2348ed6dc597f) into the build directory and applies the [comparison patches](hku/) for output, covariance, preprocessing, prediction and IMU coverage. |
+
+## Build this fork
+
+Start in a ROS 2 workspace with a `src/` directory. Use a full Git clone because the build reads historical Git objects from this repository and the ikd-Tree submodule. A source ZIP omits those objects.
+
+```bash
+git clone --recurse-submodules https://github.com/channgan/FAST_LIO.git src/FAST_LIO
+git -C src/FAST_LIO cat-file -e 'cc3c9e8:config/mid360.yaml'
+git -C src/FAST_LIO submodule status --recursive
+```
+
+Source ROS 2 and the dependency workspace before building. Check [CMakeLists.txt](CMakeLists.txt) and [package.xml](package.xml) for requirements, including `aircraft_geometry`, `px4_msgs` and `livox_ros_driver2`. The compiler must also be able to find `odom_variance_bridge/position_consistency.hpp`. These dependencies are supplied separately. The comparison build uses Bash, Git, tar and patch.
+
+```bash
+colcon build --packages-select fast_lio --cmake-args -DBUILD_TESTING=ON
+source install/setup.bash
+colcon test --packages-select fast_lio
+colcon test-result --verbose
+```
+
+See [test/](test/) for sampling, association, timing and transport checks.
+
+---
+
+## Upstream project notes
+
 > ROS2 Fork repo maintainer: [Ericsiii](https://github.com/Ericsii)
 
 ## Related Works and Extended Application

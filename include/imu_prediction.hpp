@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cmath>
 #include <deque>
+#include "fc_imu_coverage.hpp"
 
 namespace fast_lio {
 
@@ -64,7 +65,9 @@ public:
         Sample prev = anchor_imu_;
         for (const Sample& cur : history_) {
             if (cur.ns <= prev.ns) continue;
-            if (cur.ns - prev.ns > 30000000) return false;
+            // Use measured endpoints across a short gap. A whole scan without
+            // samples needs a new scan anchor, even if the latest IMU is fresh.
+            if (cur.ns - prev.ns >= FcImuCoverage::scan_period_ns) return false;
             if (cur.ns >= target) {
                 const double f = static_cast<double>(target - prev.ns) / (cur.ns - prev.ns);
                 Sample end{target, prev.accel + f * (cur.accel - prev.accel),

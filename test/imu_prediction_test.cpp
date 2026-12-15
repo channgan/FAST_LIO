@@ -38,8 +38,27 @@ int main() {
     assert(predictor.predict(zero+210000000,out));
     assert(std::abs(out.state.position.x()-.50045) < 1e-12);
     assert(!predictor.push(input(zero+205000000)));
-    assert(predictor.push(input(zero+250000000)));
-    assert(!predictor.predict(zero+250000000,out));
+    // Flight 64: no estimate until the second endpoint arrives. A gap just
+    // over 30 ms must not suspend the predictor until the next scan.
+    const auto resumed = zero + 240019000;
+    assert(!predictor.predict(resumed, out));
+    assert(predictor.push(input(resumed)));
+    for (const int ms : {220, 230, 240}) {
+        assert(predictor.predict(resumed, out));
+        assert(out.state.ns == zero + ms * 1000000);
+        const double dt = (ms - 180) * .001;
+        assert(std::abs(out.state.position.x() - .5 - .5 * dt * dt) < 1e-10);
+        assert(std::abs(out.state.velocity.x() - dt) < 1e-10);
+    }
+    assert(!predictor.predict(resumed, out));
+    const auto outage = resumed + fast_lio::FcImuCoverage::scan_period_ns;
+    assert(predictor.push(input(outage)));
+    assert(!predictor.predict(outage, out));
+    init.ns = outage;
+    assert(predictor.anchor(init, input(outage)));
+    assert(predictor.push(input(outage + P::period_ns)));
+    assert(predictor.predict(outage + P::period_ns, out));
+    assert(out.state.ns == zero + 350000000);
 
     // Delayed delivery must keep the integration history and emit only fresh, covered grid times.
     P delayed;

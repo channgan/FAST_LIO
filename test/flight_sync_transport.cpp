@@ -142,10 +142,36 @@ static void exercise(const std::string& mode, bool syncing_at_start)
     bad.pose.pose.position.x = std::numeric_limits<double>::quiet_NaN();
     submit(bad, "px4.invalid_body_state");
     submit(bad, "px4.nonincreasing_or_zero_stamp");
-    reference(first, VehicleStatus::ARMING_STATE_DISARMED, false);  // Source clock rolled back.
-    submit(scan(), "px4.reference_fault");
-    submit(scan(), "px4.fault_latched");
-    if (received.size() != 4) throw std::runtime_error("unexpected total EV samples");
+    // A stale status and attitude must not poison the session or change its origin.
+    auto old = first;
+    old.header.stamp.sec -= 6;
+    reference(old, VehicleStatus::ARMING_STATE_DISARMED, true);
+    submit(scan(), "px4.published");
+    auto fresh = scan();
+    reference(fresh, VehicleStatus::ARMING_STATE_ARMED, true);
+    submit(fresh, "px4.published");
+    if (received.back().reset_counter != origin_counter) throw std::runtime_error("rollback reset EV origin");
+
+    auto second_status = node->create_publisher<VehicleStatus>("/test_px4/fmu/out/vehicle_status_v1", qos);
+    auto second_attitude = node->create_publisher<VehicleAttitude>("/test_px4/fmu/out/vehicle_attitude", qos);
+    wait_for([&] { return second_status->get_subscription_count() && second_attitude->get_subscription_count(); },
+             "additional reference publishers did not match");
+    fresh = scan();
+    reference(fresh, VehicleStatus::ARMING_STATE_ARMED, true);
+    submit(fresh, "px4.published");
+    if (received.back().reset_counter != origin_counter || received.back().quality != 0)
+        throw std::runtime_error("reference conflict changed origin or reported known quality");
+
+    auto duplicate = node->create_publisher<VehicleOdometry>("/test_px4/fmu/in/vehicle_visual_odometry", qos);
+    wait_for([&] { return ev->get_publisher_count() == 2; }, "EV conflict not visible");
+    std::this_thread::sleep_for(120ms);
+    submit(scan(), "px4.duplicate_publisher");
+    duplicate.reset();
+    wait_for([&] { return ev->get_publisher_count() == 1; }, "EV conflict did not clear");
+    std::this_thread::sleep_for(120ms);
+    submit(scan(), "px4.published");
+    if (received.back().reset_counter != origin_counter) throw std::runtime_error("EV conflict reset origin");
+    if (received.size() != 8) throw std::runtime_error("unexpected total EV samples");
 }
 
 int main(int argc, char** argv)

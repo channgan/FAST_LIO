@@ -102,24 +102,38 @@ uint8_t next_reset_counter(std::string ns, size_t domain)
     return next;
 }
 
-// A reference belongs to one DDS writer. A source replacement or clock
-// rollback invalidates its session instead of silently reusing a frozen frame.
+// Bind each reference to one writer. A discarded frame never advances the
+// timestamp or refreshes the last valid observation.
+enum class Rollback { Skip, Latch };
+constexpr uint64_t severe_rollback_us = 5'000'000;
 struct Reference {
     std::array<uint8_t, RMW_GID_STORAGE_SIZE> id{};
     uint64_t stamp = 0;
     bool fault = false;
+    bool rollback_reported = false;
 
-    bool accept(size_t writers, const rclcpp::MessageInfo& info, uint64_t next)
+    bool accept(size_t writers, const rclcpp::MessageInfo& info, uint64_t next, Rollback rollback)
     {
         if (!next || fault) return false;
         if (!writers) return false;
         const auto& gid = info.get_rmw_message_info().publisher_gid.data;
         if (writers != 1 || std::all_of(gid, gid + id.size(), [](uint8_t v) { return v == 0; }) ||
-            (stamp && (next < stamp || std::memcmp(id.data(), gid, id.size()) != 0))) {
+            (stamp && std::memcmp(id.data(), gid, id.size()) != 0)) {
             fault = true;
             return false;
         }
-        if (stamp == next) return false;
+        if (next <= stamp) {
+            if (next < stamp && rollback == Rollback::Latch) {
+                fault = true;
+            } else if (stamp - next > severe_rollback_us && !rollback_reported) {
+                RCLCPP_WARN(rclcpp::get_logger("flight_odometry"),
+                            "Skipping PX4 reference %.3f s behind last accepted timestamp",
+                            static_cast<double>(stamp - next) * 1e-6);
+                rollback_reported = true;
+            }
+            return false;
+        }
+        rollback_reported = false;
         std::copy_n(gid, id.size(), id.begin());
         stamp = next;
         return true;
@@ -135,11 +149,11 @@ struct GateInput {
     Clock::time_point received{};
 
     void update(size_t writers, const rclcpp::MessageInfo& info, uint64_t stamp,
-                int next, uint64_t& revision)
+                int next, uint64_t& revision, Rollback rollback = Rollback::Latch)
     {
         const auto now = Clock::now();
         const auto previous = source.stamp;
-        if (!source.accept(writers, info, stamp)) return;
+        if (!source.accept(writers, info, stamp, rollback)) return;
         if (value != next || now - received > std::chrono::seconds(2) || stamp - previous > 2000000) {
             changed_us = stamp;
             ++revision;
@@ -188,7 +202,8 @@ public:
         status_sub_ = node.create_subscription<Status>(fmu + "out/vehicle_status_v1", px4_qos,
             [this](Status::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
                 std::lock_guard<std::mutex> guard(ref_mutex_);
-                arming_.update(status_sub_->get_publisher_count(), info, m->timestamp, m->arming_state, gate_revision_);
+                arming_.update(status_sub_->get_publisher_count(), info, m->timestamp, m->arming_state,
+                               gate_revision_, Rollback::Skip);
             }, options);
         land_sub_ = node.create_subscription<Land>(fmu + "out/vehicle_land_detected", px4_qos,
             [this](Land::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
@@ -204,7 +219,8 @@ public:
             [this](Attitude::ConstSharedPtr m, const rclcpp::MessageInfo& info) {
                 if (!flight::valid(px4_q(m->q))) return;
                 std::lock_guard<std::mutex> guard(ref_mutex_);
-                if (!attitude_id_.accept(attitude_sub_->get_publisher_count(), info, m->timestamp_sample)) return;
+                if (!attitude_id_.accept(attitude_sub_->get_publisher_count(), info, m->timestamp_sample,
+                                         Rollback::Skip)) return;
                 attitudes_.push_back(m);
                 while (attitudes_.size() > 1 &&
                        (m->timestamp_sample - attitudes_.front()->timestamp_sample > attitude_history_us ||
@@ -355,7 +371,7 @@ public:
             local_pub->publish(msg);
             count("lio.published");
         }
-        if (reference_stamp <= 0 || now < reference_stamp || !ev_->get_subscription_count()) return;
+        if (reference_stamp <= 0 || now < reference_stamp || ev_conflict_) return;
         BodyState body;
         if (!body_state(msg, imu_from_fc_, body)) return;
         const Transform local_from_flu = local_from_world * body.world_from_fc;
@@ -374,6 +390,7 @@ public:
         out.reset_counter = reset_counter;
         out.quality = update_quality(out, p.state.ns, local_from_flu.translation(), local_from_flu.linear() * body.linear_fc,
                                      false, true);
+        if (ev_conflict_) return;
         ev_->publish(out);
         count("px4.published");
     }
@@ -441,41 +458,42 @@ private:
 
     void count(const char* reason) { if (counts_) counts_(reason); }
 
+    // Check on the scan thread. Resume predictions only with a new scan reference.
+    bool sole_ev_publisher()
+    {
+        if (Clock::now() >= next_graph_check_) {
+            next_graph_check_ = Clock::now() + std::chrono::milliseconds(100);
+            const bool conflict = node_.count_publishers(ev_->get_topic_name()) > 1;
+            if (conflict && !ev_conflict_) {
+                ev_conflict_ = true;
+                std::lock_guard<std::mutex> guard(pred_mutex_);
+                pred_reference_ns_ = 0;
+                RCLCPP_ERROR(node_.get_logger(), "Multiple visual odometry publishers, pausing EV");
+            } else if (!conflict && ev_conflict_) {
+                ev_conflict_ = false;
+                RCLCPP_INFO(node_.get_logger(), "EV publisher conflict cleared, waiting for valid scan");
+            }
+        }
+        return !ev_conflict_;
+    }
+
     void send(const Raw& m, bool lidar_corrected, int64_t& published, int64_t& returned)
     {
         const auto skip = [this](const char* reason) { interrupt_scan(); count(reason); };
         if (m.header.stamp.sec < 0 || m.header.stamp.nanosec >= 1000000000) return skip("px4.invalid_stamp");
-        if (ev_fault_) return skip("px4.fault_latched");
         const uint64_t sample = static_cast<uint64_t>(rclcpp::Time(m.header.stamp).nanoseconds()) / 1000;
         if (!sample || sample <= last_sample_) return skip("px4.nonincreasing_or_zero_stamp");
         const int64_t now = node_.now().nanoseconds() / 1000;
         if (now <= 0 || sample > static_cast<uint64_t>(now)) return skip("px4.future_stamp");
-        if (!ev_->get_subscription_count()) return skip("px4.no_subscriber");
         last_sample_ = sample;
-        if (Clock::now() >= next_graph_check_) {
-            if (node_.count_publishers(ev_->get_topic_name()) > 1) {
-                ev_fault_ = true;
-                { std::lock_guard<std::mutex> guard(pred_mutex_); pred_reference_ns_ = 0; }
-                RCLCPP_ERROR(node_.get_logger(), "Multiple PX4 visual odometry publishers; EV output stopped");
-                return skip("px4.duplicate_publisher");
-            }
-            next_graph_check_ = Clock::now() + std::chrono::milliseconds(100);
-        }
+        if (!sole_ev_publisher()) return skip("px4.duplicate_publisher");
         Attitude::ConstSharedPtr attitude;
-        {
+        if (!ev_locked_) {
             std::lock_guard<std::mutex> guard(ref_mutex_);
-            if (arming_.source.fault || attitude_id_.fault) {
-                ev_fault_ = true;
-                { std::lock_guard<std::mutex> prediction_guard(pred_mutex_); pred_reference_ns_ = 0; }
-                RCLCPP_ERROR(node_.get_logger(), "PX4 reference source or timestamp changed; restart EV on the ground");
-                return skip("px4.reference_fault");
-            }
-            const bool status_fresh = arming_.fresh(now);
-            if (!status_fresh && (!ev_locked_ || !fault_reported_)) return skip("px4.status_missing_or_stale");
-            if (!ev_locked_) {
-                if (arming_.value != Status::ARMING_STATE_DISARMED) return skip("px4.init_armed");
-                attitude = nearest_attitude(attitudes_, sample);
-            }
+            if (arming_.source.fault || attitude_id_.fault) return skip("px4.reference_fault");
+            if (!arming_.fresh(now)) return skip("px4.status_missing_or_stale");
+            if (arming_.value != Status::ARMING_STATE_DISARMED) return skip("px4.init_armed");
+            attitude = nearest_attitude(attitudes_, sample);
         }
         BodyState body;
         if (!body_state(m, imu_from_fc_, body)) return skip("px4.invalid_body_state");
@@ -486,8 +504,8 @@ private:
             try {
                 reset_counter_ = next_reset_counter(ns_, node_.get_node_base_interface()->get_context()->get_domain_id());
             } catch (const std::exception& e) {
-                ev_fault_ = true;
-                RCLCPP_ERROR(node_.get_logger(), "Cannot initialize EV origin: %s", e.what());
+                RCLCPP_ERROR_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
+                                      "Cannot initialize EV origin: %s", e.what());
                 return skip("px4.origin_init_failed");
             }
             ev_locked_ = true;
@@ -629,7 +647,8 @@ private:
     size_t depth_;
     std::string ns_;
     Transform imu_from_fc_, local_from_world_;
-    bool ev_locked_ = false, ev_fault_ = false;
+    bool ev_locked_ = false;
+    std::atomic<bool> ev_conflict_{false};
     uint8_t reset_counter_ = 0;
     uint64_t last_sample_ = 0;
     Clock::time_point next_graph_check_{};
